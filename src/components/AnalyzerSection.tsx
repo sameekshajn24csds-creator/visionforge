@@ -1,33 +1,109 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { motion } from 'framer-motion';
-import { Upload, FileVideo, FileImage, X, Loader2, AlertTriangle, CheckCircle } from 'lucide-react';
+import { Upload, FileVideo, FileImage, X, Loader2, AlertTriangle, CheckCircle, ChevronDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Progress } from '@/components/ui/progress';
+import { Textarea } from '@/components/ui/textarea';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from 'sonner';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
 import { useNavigate } from 'react-router-dom';
+import { parse as parseExif } from 'exifr';
+import {
+  classifyImageInWorker,
+  preloadImageClassifier,
+  type ClassificationResult,
+} from '@/lib/imageClassifierWorker';
+import { mapModelLabelToClass } from '@/lib/imageClassifierConfig';
 
-type AnalysisResult = {
+const TEXT_MIN_LENGTH = 50;
+const TEXT_MAX_LENGTH = 5000;
+const AI_SCORE_THRESHOLD = 0.5;
+
+type CameraMetadataStatus = 'found' | 'missing' | 'unavailable';
+type AnalysisStep = 'idle' | 'loading-model' | 'classifying';
+
+type AnalysisResult = ClassificationResult & {
+  verdict: 'ai' | 'real';
   confidence: number;
-  isDeepfake: boolean;
-  details: {
-    faceManipulation: number;
-    audioSync: number;
-    temporalConsistency: number;
-    artifactDetection: number;
-  };
+  aiScore: number;
+  realScore: number;
+  analysisTime: number;
+  cameraMetadata: CameraMetadataStatus;
 };
+
+type TextAnalysisResult = {
+  verdict: 'human' | 'ai' | 'uncertain';
+  confidence: number;
+  reasons: string[];
+};
+
+function getScoreForClass(
+  predictions: ClassificationResult['predictions'],
+  imageClass: 'ai' | 'real',
+): number {
+  const prediction = predictions.find(({ label }) => mapModelLabelToClass(label) === imageClass);
+  if (!prediction || !Number.isFinite(prediction.score) || prediction.score < 0 || prediction.score > 1) {
+    throw new Error(`The image model did not return a valid ${imageClass} score.`);
+  }
+  return prediction.score;
+}
+
+function getDisplayLabelMapping(label: string): 'fake' | 'real' | 'unmapped' {
+  const mappedClass = mapModelLabelToClass(label);
+  if (mappedClass === 'ai') return 'fake';
+  return mappedClass ?? 'unmapped';
+}
+
+async function readCameraMetadata(file: File): Promise<CameraMetadataStatus> {
+  try {
+    const metadata: unknown = await parseExif(file, ['Make', 'Model']);
+    if (!metadata || typeof metadata !== 'object') return 'missing';
+
+    const { Make, Model } = metadata as { Make?: unknown; Model?: unknown };
+    const hasCameraIdentity = [Make, Model].some(
+      (value) => typeof value === 'string' && value.trim().length > 0,
+    );
+    return hasCameraIdentity ? 'found' : 'missing';
+  } catch (error) {
+    console.error('Could not read image EXIF metadata:', error);
+    return 'unavailable';
+  }
+}
 
 export function AnalyzerSection() {
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [analysisStep, setAnalysisStep] = useState<AnalysisStep>('idle');
+  const [modelState, setModelState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [result, setResult] = useState<AnalysisResult | null>(null);
-  
+  const [isDebugPanelOpen, setIsDebugPanelOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState('image');
+  const [text, setText] = useState('');
+  const [isTextAnalyzing, setIsTextAnalyzing] = useState(false);
+  const [textResult, setTextResult] = useState<TextAnalysisResult | null>(null);
+
   const { user } = useAuth();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    let active = true;
+    preloadImageClassifier()
+      .then(() => {
+        if (active) setModelState('ready');
+      })
+      .catch((error: unknown) => {
+        console.error('Could not preload the image classification model:', error);
+        if (active) setModelState('error');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -54,7 +130,6 @@ export function AnalyzerSection() {
     setFile(null);
     setPreview(null);
     setResult(null);
-    setProgress(0);
   };
 
   const saveAnalysisToHistory = async (analysisResult: AnalysisResult) => {
@@ -65,12 +140,8 @@ export function AnalyzerSection() {
       file_name: file.name,
       file_type: file.type,
       file_size: file.size,
-      is_deepfake: analysisResult.isDeepfake,
-      confidence: analysisResult.confidence,
-      face_manipulation: analysisResult.details.faceManipulation,
-      temporal_consistency: analysisResult.details.temporalConsistency,
-      artifact_detection: analysisResult.details.artifactDetection,
-      audio_sync: analysisResult.details.audioSync,
+      is_deepfake: analysisResult.verdict === 'ai',
+      confidence: analysisResult.confidence * 100,
     });
 
     if (error) {
@@ -79,50 +150,103 @@ export function AnalyzerSection() {
   };
 
   const analyzeFile = async () => {
-    if (!file) return;
-    
+    if (!file || isAnalyzing) return;
+    if (!file.type.startsWith('image/')) {
+      toast.error('The image analysis model only supports image files.');
+      return;
+    }
+
     setIsAnalyzing(true);
-    setProgress(0);
+    const analysisStartedAt = performance.now();
+    setAnalysisStep(modelState === 'ready' ? 'classifying' : 'loading-model');
+    setResult(null);
 
-    // Simulated analysis - Replace with actual API call to your model
-    const interval = setInterval(() => {
-      setProgress(prev => {
-        if (prev >= 100) {
-          clearInterval(interval);
-          return 100;
-        }
-        return prev + Math.random() * 15;
-      });
-    }, 200);
-
-    // Simulate API response
-    setTimeout(async () => {
-      clearInterval(interval);
-      setProgress(100);
-      setIsAnalyzing(false);
-      
-      // Mock result - Replace with actual model response
-      const analysisResult: AnalysisResult = {
-        confidence: Math.random() * 100,
-        isDeepfake: Math.random() > 0.5,
-        details: {
-          faceManipulation: Math.random() * 100,
-          audioSync: Math.random() * 100,
-          temporalConsistency: Math.random() * 100,
-          artifactDetection: Math.random() * 100,
-        },
-      };
-      
-      setResult(analysisResult);
-      
-      // Save to history if user is logged in
-      if (user) {
-        await saveAnalysisToHistory(analysisResult);
+    try {
+      const [classifications, cameraMetadata] = await Promise.all([
+        classifyImageInWorker(file),
+        readCameraMetadata(file),
+      ]);
+      if (classifications.predictions.length === 0) {
+        throw new Error('The image model returned no classification results.');
       }
-      
+
+      const labelMapping = Object.entries(classifications.id2label).map(([index, label]) => ({
+        index,
+        label,
+        mapsTo: getDisplayLabelMapping(label),
+      }));
+      console.log('Image detector model:', {
+        modelId: classifications.modelId,
+        dtype: classifications.dtype,
+        device: classifications.device,
+        configNameOrPath: classifications.configNameOrPath,
+      });
+      console.log('Image detector id2label mapping:', labelMapping);
+      console.log('Image detector raw labels and scores:', classifications.predictions);
+
+      const aiScore = getScoreForClass(classifications.predictions, 'ai');
+      const realScore = getScoreForClass(classifications.predictions, 'real');
+      const verdict = aiScore >= AI_SCORE_THRESHOLD ? 'ai' : 'real';
+      const confidence = verdict === 'ai' ? aiScore : realScore;
+      const data: AnalysisResult = {
+        ...classifications,
+        verdict,
+        confidence,
+        aiScore,
+        realScore,
+        analysisTime: performance.now() - analysisStartedAt,
+        cameraMetadata,
+      };
+
+      setResult(data);
+      if (user) await saveAnalysisToHistory(data);
       toast.success('Analysis complete!');
-    }, 3000);
+    } catch (error) {
+      console.error('Image analysis request failed:', error);
+      toast.error(error instanceof Error ? error.message : 'Image analysis failed. Please try again.');
+    } finally {
+      setIsAnalyzing(false);
+      setAnalysisStep('idle');
+    }
   };
+
+  const analyzeText = async () => {
+    if (text.length < TEXT_MIN_LENGTH || isTextAnalyzing) return;
+
+    setIsTextAnalyzing(true);
+    setTextResult(null);
+
+    try {
+      const { data, error } = await supabase.functions.invoke<TextAnalysisResult>('analyze-text', {
+        body: { text },
+      });
+
+      if (error) {
+        console.error('Text analysis failed:', error);
+        toast.error(`Text analysis failed: ${error.message}`);
+        return;
+      }
+
+      if (!data) {
+        console.error('Text analysis returned no result');
+        toast.error('Text analysis returned no result. Please try again.');
+        return;
+      }
+
+      setTextResult(data);
+    } catch (error) {
+      console.error('Text analysis request failed:', error);
+      toast.error('Could not reach the text analysis service. Please try again.');
+    } finally {
+      setIsTextAnalyzing(false);
+    }
+  };
+
+  const textVerdict = textResult?.verdict === 'ai'
+    ? { label: 'Likely AI-generated', className: 'border-destructive/50 bg-destructive/10 text-destructive' }
+    : textResult?.verdict === 'human'
+      ? { label: 'Likely human-written', className: 'border-neon-green/50 bg-neon-green/10 text-neon-green' }
+      : { label: 'Uncertain', className: 'border-primary/50 bg-primary/10 text-primary' };
 
   return (
     <section id="analyzer" className="py-24 relative">
@@ -138,7 +262,7 @@ export function AnalyzerSection() {
             <span className="text-gradient">ANALYZE</span> MEDIA
           </h2>
           <p className="text-muted-foreground text-lg max-w-xl mx-auto">
-            Upload your video or image to detect potential deepfake manipulation
+            Analyze images or text for signs of AI manipulation
           </p>
           {!user && (
             <p className="text-sm text-muted-foreground mt-2">
@@ -158,144 +282,295 @@ export function AnalyzerSection() {
             transition={{ duration: 0.6, delay: 0.2 }}
             className="glass-card p-8"
           >
-            {!file ? (
-              <div
-                onDrop={handleDrop}
-                onDragOver={(e) => e.preventDefault()}
-                className="upload-zone flex flex-col items-center justify-center min-h-[300px] cursor-pointer"
-                onClick={() => document.getElementById('file-input')?.click()}
-              >
-                <Upload className="w-16 h-16 text-primary mb-6" />
-                <h3 className="font-display text-xl mb-2">Drop your file here</h3>
-                <p className="text-muted-foreground mb-4">or click to browse</p>
-                <div className="flex gap-4 text-sm text-muted-foreground">
-                  <span className="flex items-center gap-1">
-                    <FileVideo className="w-4 h-4" /> Video
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <FileImage className="w-4 h-4" /> Image
-                  </span>
-                </div>
-                <input
-                  id="file-input"
-                  type="file"
-                  accept="video/*,image/*"
-                  onChange={handleFileSelect}
-                  className="hidden"
-                />
-              </div>
-            ) : (
-              <div className="space-y-6">
-                {/* File preview */}
-                <div className="relative rounded-xl overflow-hidden bg-secondary/50">
-                  <button
-                    onClick={clearFile}
-                    className="absolute top-4 right-4 z-10 p-2 rounded-full bg-background/80 hover:bg-background transition-colors"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                  {file.type.startsWith('video/') ? (
-                    <video
-                      src={preview!}
-                      controls
-                      className="w-full max-h-[400px] object-contain"
-                    />
-                  ) : (
-                    <img
-                      src={preview!}
-                      alt="Preview"
-                      className="w-full max-h-[400px] object-contain"
-                    />
-                  )}
-                </div>
+            <Tabs value={activeTab} onValueChange={setActiveTab}>
+              <TabsList className="grid w-full max-w-sm grid-cols-2 mx-auto mb-6">
+                <TabsTrigger value="image">Image Analyzer</TabsTrigger>
+                <TabsTrigger value="text">Text Analyzer</TabsTrigger>
+              </TabsList>
 
-                {/* Analysis progress */}
-                {isAnalyzing && (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="flex items-center gap-2">
-                        <Loader2 className="w-4 h-4 animate-spin text-primary" />
-                        Analyzing...
+              <TabsContent value="image">
+                {!file ? (
+                  <div
+                    onDrop={handleDrop}
+                    onDragOver={(e) => e.preventDefault()}
+                    className="upload-zone flex flex-col items-center justify-center min-h-[300px] cursor-pointer"
+                    onClick={() => document.getElementById('file-input')?.click()}
+                  >
+                    <Upload className="w-16 h-16 text-primary mb-6" />
+                    <h3 className="font-display text-xl mb-2">Drop your file here</h3>
+                    <p className="text-muted-foreground mb-4">or click to browse</p>
+                    <div className="flex gap-4 text-sm text-muted-foreground">
+                      <span className="flex items-center gap-1">
+                        <FileVideo className="w-4 h-4" /> Video
                       </span>
-                      <span className="text-muted-foreground">{Math.round(progress)}%</span>
+                      <span className="flex items-center gap-1">
+                        <FileImage className="w-4 h-4" /> Image
+                      </span>
                     </div>
-                    <Progress value={progress} className="h-2" />
+                    <input
+                      id="file-input"
+                      type="file"
+                      accept="video/*,image/*"
+                      onChange={handleFileSelect}
+                      className="hidden"
+                    />
                   </div>
-                )}
+                ) : (
+                  <div className="space-y-6">
+                    {/* File preview */}
+                    <div className="relative rounded-xl overflow-hidden bg-secondary/50">
+                      <button
+                        onClick={clearFile}
+                        className="absolute top-4 right-4 z-10 p-2 rounded-full bg-background/80 hover:bg-background transition-colors"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                      {file.type.startsWith('video/') ? (
+                        <video
+                          src={preview!}
+                          controls
+                          className="w-full max-h-[400px] object-contain"
+                        />
+                      ) : (
+                        <img
+                          src={preview!}
+                          alt="Preview"
+                          className="w-full max-h-[400px] object-contain"
+                        />
+                      )}
+                    </div>
 
-                {/* Results */}
-                {result && !isAnalyzing && (
-                  <motion.div
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    className="space-y-6"
-                  >
-                    {/* Main verdict */}
-                    <div className={`p-6 rounded-xl border ${result.isDeepfake ? 'border-destructive/50 bg-destructive/10' : 'border-neon-green/50 bg-neon-green/10'}`}>
-                      <div className="flex items-center gap-4">
-                        {result.isDeepfake ? (
-                          <AlertTriangle className="w-12 h-12 text-destructive" />
-                        ) : (
-                          <CheckCircle className="w-12 h-12 text-neon-green" />
-                        )}
+                    {isAnalyzing && (
+                      <div className="flex items-start gap-3 rounded-lg bg-secondary/40 p-4" aria-live="polite">
+                        <Loader2 className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-primary" />
                         <div>
-                          <h3 className="font-display text-2xl font-bold">
-                            {result.isDeepfake ? 'DEEPFAKE DETECTED' : 'AUTHENTIC'}
-                          </h3>
-                          <p className="text-muted-foreground">
-                            Confidence: {result.confidence.toFixed(1)}%
+                          <p className="font-medium">
+                            {analysisStep === 'loading-model'
+                              ? 'Loading model...'
+                              : 'Analyzing image...'}
+                          </p>
+                          <p className="text-sm text-muted-foreground">
+                            {analysisStep === 'loading-model'
+                              ? 'Loading and warming the full-precision model in your browser.'
+                              : 'Running the model locally in your browser.'}
                           </p>
                         </div>
                       </div>
-                    </div>
+                    )}
 
-                    {/* Detailed metrics */}
-                    <div className="grid grid-cols-2 gap-4">
-                      {Object.entries(result.details).map(([key, value]) => (
-                        <div key={key} className="p-4 rounded-lg bg-secondary/50">
-                          <p className="text-sm text-muted-foreground mb-2 capitalize">
-                            {key.replace(/([A-Z])/g, ' $1').trim()}
-                          </p>
-                          <div className="flex items-center gap-3">
-                            <Progress value={value} className="h-2 flex-1" />
-                            <span className="text-sm font-medium w-12">{value.toFixed(0)}%</span>
+                    {/* Results */}
+                    {result && !isAnalyzing && (
+                      <motion.div
+                        initial={{ opacity: 0, scale: 0.95 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        className="space-y-6"
+                      >
+                        <div className={`rounded-xl border p-6 ${
+                          result.verdict === 'ai'
+                            ? 'border-destructive/50 bg-destructive/10'
+                            : 'border-neon-green/50 bg-neon-green/10'
+                        }`}>
+                          <div className="flex items-center gap-4">
+                            {result.verdict === 'ai' ? (
+                              <AlertTriangle className="h-12 w-12 shrink-0 text-destructive" />
+                            ) : (
+                              <CheckCircle className="h-12 w-12 shrink-0 text-neon-green" />
+                            )}
+                            <h3 className="font-display text-2xl font-bold">
+                              {result.verdict === 'ai'
+                                ? `AI-GENERATED / FAKE (${(result.aiScore * 100).toFixed(0)}%)`
+                                : `REAL (${(result.realScore * 100).toFixed(0)}%)`}
+                            </h3>
                           </div>
                         </div>
-                      ))}
-                    </div>
-                    
-                    {user && (
-                      <p className="text-sm text-center text-muted-foreground">
-                        ✓ Analysis saved to your history
-                      </p>
+
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-sm">
+                            <span className="font-medium">Model confidence</span>
+                            <span className="text-muted-foreground">
+                              {(result.confidence * 100).toFixed(1)}%
+                            </span>
+                          </div>
+                          <Progress value={result.confidence * 100} className="h-2" />
+                          <p className="text-xs text-muted-foreground">
+                            AI score: {(result.aiScore * 100).toFixed(1)}% · Real score: {(result.realScore * 100).toFixed(1)}%
+                          </p>
+                        </div>
+
+                        <p className="text-xs text-muted-foreground">
+                          {result.cameraMetadata === 'found'
+                            ? 'Camera metadata found (supports authentic)'
+                            : result.cameraMetadata === 'missing'
+                              ? 'No camera metadata (common for screenshots and AI images)'
+                              : 'Camera metadata could not be read.'}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          Analyzed in {(result.analysisTime / 1000).toFixed(1)}s
+                        </p>
+                        <p className="text-xs text-muted-foreground">AI estimate, not proof.</p>
+                        <Collapsible
+                          open={isDebugPanelOpen}
+                          onOpenChange={setIsDebugPanelOpen}
+                          className="rounded-md border border-border/60"
+                        >
+                          <CollapsibleTrigger className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                            Model debug
+                            <ChevronDown className={`h-4 w-4 transition-transform ${isDebugPanelOpen ? 'rotate-180' : ''}`} />
+                          </CollapsibleTrigger>
+                          <CollapsibleContent className="space-y-2 border-t border-border/60 px-3 py-3 text-xs">
+                            <p>
+                              Model ID: <code className="break-all">{result.modelId}</code>
+                            </p>
+                            <p>
+                              Runtime: {result.device === 'webgpu' ? 'WebGPU' : 'WASM fallback'} · {result.dtype}
+                            </p>
+                            <p>
+                              Model config name: <code className="break-all">{result.configNameOrPath ?? 'not set'}</code>
+                            </p>
+                            <div>
+                              <p className="mb-1 font-medium">Config id2label and mapping</p>
+                              {Object.entries(result.id2label).map(([index, label]) => (
+                                <p key={index}>
+                                  {index}: {label} → {getDisplayLabelMapping(label)}
+                                </p>
+                              ))}
+                            </div>
+                            <div>
+                              <p className="mb-1 font-medium">Raw output labels and scores</p>
+                              {result.predictions.map(({ label, score }, index) => (
+                                <p key={`${label}-${index}`}>
+                                  {label}: {score.toFixed(6)} → {getDisplayLabelMapping(label)}
+                                </p>
+                              ))}
+                            </div>
+                          </CollapsibleContent>
+                        </Collapsible>
+                        {user && (
+                          <p className="text-sm text-center text-muted-foreground">
+                            ✓ Analysis saved to your history
+                          </p>
+                        )}
+                      </motion.div>
                     )}
+
+                    {/* Analyze button */}
+                    {!isAnalyzing && !result && (
+                      <>
+                        <Button
+                          variant="hero"
+                          size="lg"
+                          className="w-full"
+                          onClick={analyzeFile}
+                          disabled={!file.type.startsWith('image/')}
+                        >
+                          Start Analysis
+                        </Button>
+                        {!file.type.startsWith('image/') && (
+                          <p className="text-sm text-center text-muted-foreground">
+                            The current Hugging Face model supports images, not videos.
+                          </p>
+                        )}
+                      </>
+                    )}
+
+                    {result && (
+                      <Button
+                        variant="neon"
+                        size="lg"
+                        className="w-full"
+                        onClick={clearFile}
+                      >
+                        Analyze Another File
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </TabsContent>
+
+              <TabsContent value="text" className="space-y-6">
+                <div className="space-y-2">
+                  <label htmlFor="text-to-analyze" className="text-sm font-medium">
+                    Text to analyze
+                  </label>
+                  <Textarea
+                    id="text-to-analyze"
+                    value={text}
+                    onChange={(event) => {
+                      setText(event.target.value);
+                      setTextResult(null);
+                    }}
+                    maxLength={TEXT_MAX_LENGTH}
+                    placeholder="Paste at least 50 characters of text here..."
+                    className="min-h-[200px] resize-y"
+                    disabled={isTextAnalyzing}
+                    aria-describedby="text-analysis-hint text-character-count"
+                  />
+                  <div className="flex items-center justify-between text-sm">
+                    <p id="text-analysis-hint" className="text-muted-foreground">
+                      Enter {TEXT_MIN_LENGTH}–{TEXT_MAX_LENGTH} characters.
+                    </p>
+                    <span
+                      id="text-character-count"
+                      className={text.length > TEXT_MAX_LENGTH ? 'text-destructive' : 'text-muted-foreground'}
+                      aria-live="polite"
+                    >
+                      {text.length} / {TEXT_MAX_LENGTH}
+                    </span>
+                  </div>
+                </div>
+
+                <Button
+                  variant="hero"
+                  size="lg"
+                  className="w-full"
+                  onClick={analyzeText}
+                  disabled={isTextAnalyzing || text.length < TEXT_MIN_LENGTH}
+                >
+                  {isTextAnalyzing && <Loader2 className="animate-spin" />}
+                  {isTextAnalyzing ? 'Analyzing text...' : 'Analyze Text'}
+                </Button>
+
+                {textResult && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    className="rounded-xl border border-border/50 bg-secondary/30 p-6 space-y-6"
+                    aria-live="polite"
+                  >
+                    <div className={`rounded-lg border p-4 ${textVerdict.className}`}>
+                      <h3 className="font-display text-xl font-bold">{textVerdict.label}</h3>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-sm">
+                        <span className="font-medium">Confidence</span>
+                        <span className="text-muted-foreground">
+                          {(textResult.confidence * 100).toFixed(1)}%
+                        </span>
+                      </div>
+                      <Progress value={textResult.confidence * 100} className="h-2" />
+                    </div>
+
+                    <div className="space-y-3">
+                      <h4 className="font-semibold">Reasons</h4>
+                      {textResult.reasons.length > 0 ? (
+                        <ul className="list-disc space-y-2 pl-5 text-sm text-muted-foreground">
+                          {textResult.reasons.map((reason, index) => (
+                            <li key={`${index}-${reason}`}>{reason}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">No reasons were provided.</p>
+                      )}
+                    </div>
+
+                    <p className="text-xs text-muted-foreground">
+                      AI-text detection is an estimate and may be incorrect.
+                    </p>
                   </motion.div>
                 )}
-
-                {/* Analyze button */}
-                {!isAnalyzing && !result && (
-                  <Button
-                    variant="hero"
-                    size="lg"
-                    className="w-full"
-                    onClick={analyzeFile}
-                  >
-                    Start Analysis
-                  </Button>
-                )}
-
-                {result && (
-                  <Button
-                    variant="neon"
-                    size="lg"
-                    className="w-full"
-                    onClick={clearFile}
-                  >
-                    Analyze Another File
-                  </Button>
-                )}
-              </div>
-            )}
+              </TabsContent>
+            </Tabs>
           </motion.div>
         </div>
       </div>
