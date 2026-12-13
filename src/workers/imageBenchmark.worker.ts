@@ -1,5 +1,6 @@
 import type { ImageClassificationPipeline } from '@huggingface/transformers';
 import { AI_DETECTION_THRESHOLD, mapModelLabelToClass, type ImageClass, type ModelDType } from '@/lib/imageClassifierConfig';
+import { calculateBenchmarkMetrics, type BenchmarkImageScore } from '@/lib/benchmarkMetrics';
 
 type BenchmarkCandidate = {
   id: string;
@@ -24,6 +25,11 @@ type BenchmarkResult = {
   realFalsePositives?: number;
   aiMisses?: number;
   averageSeconds?: number;
+  imageScores?: BenchmarkImageScore[];
+  rocAuc?: number;
+  bestThreshold?: number;
+  balancedAccuracyAtBestThreshold?: number;
+  accuracyAtBestThreshold?: number;
   error?: string;
 };
 
@@ -128,6 +134,7 @@ async function runCandidate(
     let realFalsePositives = 0;
     let aiMisses = 0;
     let inferenceMilliseconds = 0;
+    const imageScores: BenchmarkImageScore[] = [];
 
     for (const [index, image] of images.entries()) {
       reportProgress('running', index + 1);
@@ -138,13 +145,16 @@ async function runCandidate(
       const predictions = await classifier(blob, { top_k: null });
       inferenceMilliseconds += performance.now() - startedAt;
 
-      const predictedAsAi = getClassScore(predictions, 'ai') >= AI_DETECTION_THRESHOLD;
+      const aiScore = getClassScore(predictions, 'ai');
+      imageScores.push({ imageName: image.name, expected: image.expected, aiScore });
+      const predictedAsAi = aiScore >= AI_DETECTION_THRESHOLD;
       const isCorrect = predictedAsAi === (image.expected === 'ai');
       if (isCorrect) correct += 1;
       if (image.expected === 'real' && predictedAsAi) realFalsePositives += 1;
       if (image.expected === 'ai' && !predictedAsAi) aiMisses += 1;
     }
 
+    const metrics = calculateBenchmarkMetrics(imageScores);
     classifier = null;
     return {
       candidateId,
@@ -157,6 +167,8 @@ async function runCandidate(
       realFalsePositives,
       aiMisses,
       averageSeconds: inferenceMilliseconds / images.length / 1000,
+      imageScores,
+      ...metrics,
     };
   };
 

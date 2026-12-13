@@ -3,11 +3,10 @@ import { ArrowLeft, Loader2, Play, RotateCcw } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
   AI_DETECTION_THRESHOLD,
-  saveSelectedImageModels,
   type ImageClass,
-  type ImageModelDefinition,
   type ModelDType,
 } from '@/lib/imageClassifierConfig';
+import type { BenchmarkImageScore } from '@/lib/benchmarkMetrics';
 
 const DTYPE_OPTIONS: ModelDType[] = ['q8', 'fp32'];
 
@@ -61,6 +60,11 @@ type BenchmarkRow = {
   realFalsePositives?: number;
   aiMisses?: number;
   averageSeconds?: number;
+  imageScores?: BenchmarkImageScore[];
+  rocAuc?: number;
+  bestThreshold?: number;
+  balancedAccuracyAtBestThreshold?: number;
+  accuracyAtBestThreshold?: number;
   error?: string;
 };
 
@@ -86,7 +90,7 @@ type ImageListResponse = {
 };
 
 const BENCHMARK_IMAGES_PER_CLASS = 10;
-const BENCHMARK_SESSION_KEY = 'visionforge.benchmark-run';
+const BENCHMARK_SESSION_KEY = 'visionforge.benchmark-run-v2';
 
 type SavedBenchmarkRun = {
   datasetKey: string;
@@ -116,19 +120,45 @@ function getDatasetKey(images: DatasetImage[]): string {
     .join('|');
 }
 
+function isBenchmarkImageScore(value: unknown): value is BenchmarkImageScore {
+  if (!value || typeof value !== 'object') return false;
+  const score = value as Partial<BenchmarkImageScore>;
+  return (
+    typeof score.imageName === 'string' &&
+    (score.expected === 'ai' || score.expected === 'real') &&
+    typeof score.aiScore === 'number' &&
+    Number.isFinite(score.aiScore) &&
+    score.aiScore >= 0 &&
+    score.aiScore <= 1
+  );
+}
+
 function isBenchmarkRow(value: unknown): value is BenchmarkRow {
   if (!value || typeof value !== 'object') return false;
   const row = value as Partial<BenchmarkRow>;
-  return (
+  const validStatus =
     typeof row.candidateId === 'string' &&
     typeof row.modelId === 'string' &&
     typeof row.modelName === 'string' &&
     (row.dtype === 'q8' || row.dtype === 'fp32') &&
-    ['pending', 'loading', 'warming', 'running', 'complete', 'failed'].includes(row.status ?? '')
+    ['pending', 'loading', 'warming', 'running', 'complete', 'failed'].includes(row.status ?? '');
+  if (!validStatus || row.status !== 'complete') return validStatus;
+
+  return (
+    Number.isFinite(row.accuracy) &&
+    Number.isFinite(row.realFalsePositives) &&
+    Number.isFinite(row.aiMisses) &&
+    Number.isFinite(row.averageSeconds) &&
+    Number.isFinite(row.rocAuc) &&
+    Number.isFinite(row.bestThreshold) &&
+    Number.isFinite(row.balancedAccuracyAtBestThreshold) &&
+    Number.isFinite(row.accuracyAtBestThreshold) &&
+    Array.isArray(row.imageScores) &&
+    row.imageScores.every(isBenchmarkImageScore)
   );
 }
 
-function readSavedRows(datasetKey: string): BenchmarkRow[] | null {
+function readSavedRows(datasetKey: string, imageCount: number): BenchmarkRow[] | null {
   try {
     const stored = window.sessionStorage.getItem(BENCHMARK_SESSION_KEY);
     if (!stored) return null;
@@ -151,11 +181,14 @@ function readSavedRows(datasetKey: string): BenchmarkRow[] | null {
       const savedRow = savedRun.rows?.find(({ candidateId }) => candidateId === template.candidateId);
       if (!savedRow) return template;
 
-      const completedStatus = savedRow.status === 'complete' || savedRow.status === 'failed';
+      const completedStatus =
+        savedRow.status === 'complete' &&
+        savedRow.imageScores?.length === imageCount;
+      const failedStatus = savedRow.status === 'failed';
       return {
         ...template,
         ...savedRow,
-        status: completedStatus ? savedRow.status : 'pending',
+        status: completedStatus || failedStatus ? savedRow.status : 'pending',
         imageIndex: undefined,
         imageCount: undefined,
       };
@@ -166,22 +199,23 @@ function readSavedRows(datasetKey: string): BenchmarkRow[] | null {
   }
 }
 
-function getWinningModels(rows: BenchmarkRow[]): ImageModelDefinition[] {
-  return rows
-    .filter((row) => row.status === 'complete' && row.accuracy !== undefined && row.averageSeconds !== undefined)
-    .sort((left, right) =>
-      (right.accuracy ?? 0) - (left.accuracy ?? 0) ||
-      (left.averageSeconds ?? Infinity) - (right.averageSeconds ?? Infinity),
-    )
-    .filter((row, index, availableRows) =>
-      availableRows.findIndex(({ modelId }) => modelId === row.modelId) === index,
-    )
-    .slice(0, 1)
-    .map(({ modelId, modelName, dtype }) => ({
-      id: modelId,
-      name: modelName,
-      dtype,
-    }));
+function compareModelRows(left: BenchmarkRow, right: BenchmarkRow): number {
+  return (
+    (right.rocAuc ?? -1) - (left.rocAuc ?? -1) ||
+    (right.balancedAccuracyAtBestThreshold ?? -1) - (left.balancedAccuracyAtBestThreshold ?? -1) ||
+    (right.accuracyAtBestThreshold ?? -1) - (left.accuracyAtBestThreshold ?? -1) ||
+    (left.averageSeconds ?? Infinity) - (right.averageSeconds ?? Infinity)
+  );
+}
+
+function getTopModelRows(rows: BenchmarkRow[]): BenchmarkRow[] {
+  const bestByModel = new Map<string, BenchmarkRow>();
+  for (const row of rows) {
+    if (row.status !== 'complete' || row.rocAuc === undefined || !row.imageScores) continue;
+    const current = bestByModel.get(row.modelId);
+    if (!current || compareModelRows(row, current) < 0) bestByModel.set(row.modelId, row);
+  }
+  return [...bestByModel.values()].sort(compareModelRows).slice(0, 2);
 }
 
 export default function Benchmark() {
@@ -190,7 +224,6 @@ export default function Benchmark() {
   const [isLoadingImages, setIsLoadingImages] = useState(true);
   const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedModels, setSelectedModels] = useState<ImageModelDefinition[]>([]);
   const [activeCandidate, setActiveCandidate] = useState<string | null>(null);
   const workerRef = useRef<Worker | null>(null);
 
@@ -214,7 +247,7 @@ export default function Benchmark() {
         ...listedImages.ai.map(({ name, url }) => ({ name, url, expected: 'ai' as const })),
       ];
       setImages(dataset);
-      setRows(readSavedRows(getDatasetKey(dataset)) ?? getInitialRows());
+      setRows(readSavedRows(getDatasetKey(dataset), dataset.length) ?? getInitialRows());
     } catch (loadError) {
       const message = loadError instanceof Error ? loadError.message : String(loadError);
       setError(message);
@@ -303,7 +336,6 @@ export default function Benchmark() {
 
     setError(null);
     if (restartCompletedRun) setRows(getInitialRows());
-    setSelectedModels([]);
     setIsRunning(true);
     setActiveCandidate(null);
 
@@ -331,20 +363,6 @@ export default function Benchmark() {
     workerRef.current = null;
   }, [allRowsComplete, isRunning]);
 
-  useEffect(() => {
-    if (!allRowsComplete) return;
-    const winners = getWinningModels(rows);
-    if (winners.length === 0) return;
-
-    try {
-      saveSelectedImageModels(winners);
-      setSelectedModels(winners);
-    } catch (saveError) {
-      const message = saveError instanceof Error ? saveError.message : String(saveError);
-      setError(`Benchmark finished, but the winning model selection could not be saved: ${message}`);
-    }
-  }, [allRowsComplete, rows]);
-
   const canRun =
     !isLoadingImages &&
     !isRunning &&
@@ -352,6 +370,7 @@ export default function Benchmark() {
     imageCounts.ai >= BENCHMARK_IMAGES_PER_CLASS;
 
   const currentRow = rows.find(({ candidateId }) => candidateId === activeCandidate);
+  const topModelRows = useMemo(() => getTopModelRows(rows), [rows]);
 
   return (
     <main className="min-h-screen bg-background px-4 py-10 text-foreground sm:px-8">
@@ -439,14 +458,19 @@ export default function Benchmark() {
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[850px] border-collapse text-left text-sm">
+            <table className="w-full min-w-[1450px] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-border text-muted-foreground">
                   <th className="px-3 py-3 font-medium">Model</th>
                   <th className="px-3 py-3 font-medium">Dtype</th>
-                  <th className="px-3 py-3 font-medium">Accuracy</th>
+                  <th className="px-3 py-3 font-medium">
+                    Accuracy @ {AI_DETECTION_THRESHOLD.toFixed(1)}
+                  </th>
                   <th className="px-3 py-3 font-medium">Real → AI</th>
                   <th className="px-3 py-3 font-medium">AI missed</th>
+                  <th className="px-3 py-3 font-medium">ROC AUC</th>
+                  <th className="px-3 py-3 font-medium">Best threshold</th>
+                  <th className="px-3 py-3 font-medium">Accuracy @ best</th>
                   <th className="px-3 py-3 font-medium">Avg seconds / image</th>
                   <th className="px-3 py-3 font-medium">Runtime / status</th>
                 </tr>
@@ -464,6 +488,19 @@ export default function Benchmark() {
                     </td>
                     <td className="px-3 py-3">{row.realFalsePositives ?? '—'}</td>
                     <td className="px-3 py-3">{row.aiMisses ?? '—'}</td>
+                    <td className="px-3 py-3">{row.rocAuc?.toFixed(3) ?? '—'}</td>
+                    <td className="px-3 py-3">
+                      {row.bestThreshold === undefined
+                        ? '—'
+                        : row.bestThreshold > 1
+                          ? '>1'
+                          : row.bestThreshold.toFixed(3)}
+                    </td>
+                    <td className="px-3 py-3">
+                      {row.accuracyAtBestThreshold === undefined
+                        ? '—'
+                        : `${(row.accuracyAtBestThreshold * 100).toFixed(1)}%`}
+                    </td>
                     <td className="px-3 py-3">{row.averageSeconds?.toFixed(3) ?? '—'}</td>
                     <td className="max-w-sm px-3 py-3">
                       <span>
@@ -478,10 +515,55 @@ export default function Benchmark() {
             </table>
           </div>
           <p className="text-xs text-muted-foreground">
-            Accuracy is measured using the same {AI_DETECTION_THRESHOLD.toFixed(1)} AI-score threshold used by the app.
-            Average time includes model inference only; download and warm-up time are excluded.
+            The best threshold maximizes balanced accuracy on this test set; accuracy at that threshold is reported
+            separately. These are in-sample results, not held-out validation. Average time excludes downloads and warm-up.
           </p>
         </section>
+
+        {topModelRows.length > 0 && (
+          <section className="glass-card space-y-4 p-5">
+            <div>
+              <h2 className="text-lg font-semibold">Per-image AI scores</h2>
+              <p className="text-sm text-muted-foreground">
+                Top distinct models ranked by ROC AUC; each uses its best dtype. Scores are the raw AI-class probabilities.
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[600px] border-collapse text-left text-sm">
+                <thead>
+                  <tr className="border-b border-border text-muted-foreground">
+                    <th className="px-3 py-2 font-medium">Image</th>
+                    <th className="px-3 py-2 font-medium">Label</th>
+                    {topModelRows.map((row) => (
+                      <th key={row.candidateId} className="px-3 py-2 font-medium">
+                        {row.modelName} ({row.dtype.toUpperCase()})
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {images.map((image) => (
+                    <tr key={`${image.expected}:${image.name}`} className="border-b border-border/60">
+                      <td className="px-3 py-2">{image.name}</td>
+                      <td className="px-3 py-2 uppercase">{image.expected}</td>
+                      {topModelRows.map((row) => {
+                        const score = row.imageScores?.find(
+                          ({ imageName, expected }) =>
+                            imageName === image.name && expected === image.expected,
+                        );
+                        return (
+                          <td key={row.candidateId} className="px-3 py-2 tabular-nums">
+                            {score ? score.aiScore.toFixed(4) : '—'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
 
         <section className="glass-card space-y-3 p-5">
           <h2 className="text-lg font-semibold">Candidates not included</h2>
@@ -496,21 +578,9 @@ export default function Benchmark() {
           </ul>
         </section>
 
-        {selectedModels.length > 0 && (
-          <section className="glass-card space-y-3 p-5" aria-live="polite">
-            <h2 className="text-lg font-semibold">Saved for the analyzer</h2>
-            <p className="text-sm text-muted-foreground">
-              The best measured candidate, ranked by accuracy then speed, is saved. Reload the analyzer to use:
-            </p>
-            <ul className="space-y-1 text-sm">
-              {selectedModels.map((model) => (
-                <li key={model.id}>
-                  {model.name} · {model.dtype.toUpperCase()} · <code>{model.id}</code>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
+        <p className="text-xs text-muted-foreground">
+          Benchmark results are for comparison only and do not change the analyzer&apos;s selected model or threshold.
+        </p>
       </div>
     </main>
   );
