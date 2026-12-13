@@ -17,12 +17,13 @@ import {
   type ClassificationFailure,
   type ClassificationResult,
 } from '@/lib/imageClassifierWorker';
-import { mapModelLabelToClass } from '@/lib/imageClassifierConfig';
+import {
+  AI_DETECTION_THRESHOLD,
+  mapModelLabelToClass,
+} from '@/lib/imageClassifierConfig';
 
 const TEXT_MIN_LENGTH = 50;
 const TEXT_MAX_LENGTH = 5000;
-const SINGLE_MODEL_AI_THRESHOLD = 0.7;
-const AVERAGE_AI_THRESHOLD = 0.5;
 
 type CameraMetadataStatus = 'found' | 'missing' | 'unavailable';
 type AnalysisStep = 'idle' | 'loading-model' | 'classifying';
@@ -208,8 +209,7 @@ export function AnalyzerSection() {
 
       const aiScore = models.reduce((total, model) => total + model.aiScore, 0) / models.length;
       const realScore = models.reduce((total, model) => total + model.realScore, 0) / models.length;
-      const verdict = models.some(({ aiScore: score }) => score >= SINGLE_MODEL_AI_THRESHOLD)
-        || aiScore >= AVERAGE_AI_THRESHOLD
+      const verdict = models.some(({ aiScore: score }) => score >= AI_DETECTION_THRESHOLD)
         ? 'ai'
         : 'real';
       const confidence = verdict === 'ai'
@@ -465,7 +465,7 @@ export function AnalyzerSection() {
                           </p>
                           <p className="text-sm text-muted-foreground">
                             {analysisStep === 'loading-model'
-                              ? 'Loading and warming the full-precision model in your browser.'
+                              ? 'Loading and warming the selected model in your browser. The first download may take a while.'
                               : 'Running the model locally in your browser.'}
                           </p>
                         </div>
@@ -505,9 +505,9 @@ export function AnalyzerSection() {
                               {' '}
                               <code>{model.modelId}</code>
                               {' · '}
-                              {model.predictions
-                                .map(({ label, score }) => `${label}: ${score.toFixed(2)}`)
-                                .join(' | ')}
+                              AI {(model.aiScore * 100).toFixed(1)}% · Real {(model.realScore * 100).toFixed(1)}%
+                              {' · '}
+                              {model.dtype}
                             </p>
                           ))}
                           {result.failures.map((failure) => (

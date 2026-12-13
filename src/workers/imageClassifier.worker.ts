@@ -1,9 +1,10 @@
 import type { ImageClassificationPipeline } from '@huggingface/transformers';
 import {
-  IMAGE_MODELS,
-  IMAGE_MODEL_DTYPE,
+  DEFAULT_IMAGE_MODELS,
   mapModelLabelToClass,
+  type ImageModelDefinition,
   type ModelDevice,
+  type ModelDType,
 } from '@/lib/imageClassifierConfig';
 
 const WARMUP_IMAGE_SIZE = 224;
@@ -17,7 +18,7 @@ type ModelRuntimeInfo = {
   modelId: string;
   name: string;
   configNameOrPath: string | null;
-  dtype: typeof IMAGE_MODEL_DTYPE;
+  dtype: ModelDType;
   device: ModelDevice;
   id2label: Record<string, string>;
 };
@@ -32,10 +33,8 @@ type ModelFailure = {
   error: string;
 };
 
-type ModelDefinition = (typeof IMAGE_MODELS)[number];
-
 type LoadedModel = ModelRuntimeInfo & {
-  definition: ModelDefinition;
+  definition: ImageModelDefinition;
   classifier: ImageClassificationPipeline;
 };
 
@@ -45,7 +44,7 @@ type LoadedModels = {
 };
 
 type WorkerRequest =
-  | { id: number; type: 'preload' }
+  | { id: number; type: 'preload'; models: ImageModelDefinition[] }
   | { id: number; type: 'classify'; image: Blob };
 
 type WorkerResponse =
@@ -80,12 +79,13 @@ function getErrorMessage(error: unknown): string {
 }
 
 async function loadAndWarmModel(
-  definition: ModelDefinition,
+  definition: ImageModelDefinition,
   device: ModelDevice,
 ): Promise<LoadedModel> {
-  const { pipeline } = await import('@huggingface/transformers');
+  const { env, pipeline } = await import('@huggingface/transformers');
+  env.useBrowserCache = true;
   const classifier = await pipeline('image-classification', definition.id, {
-    dtype: IMAGE_MODEL_DTYPE,
+    dtype: definition.dtype,
     device,
   });
 
@@ -113,14 +113,14 @@ async function loadAndWarmModel(
     modelId: definition.id,
     name: definition.name,
     configNameOrPath: modelConfig._name_or_path ?? null,
-    dtype: IMAGE_MODEL_DTYPE,
+    dtype: definition.dtype,
     device,
     id2label,
   };
 }
 
 async function loadModel(
-  definition: ModelDefinition,
+  definition: ImageModelDefinition,
   hasWebGPU: boolean,
 ): Promise<LoadedModel> {
   if (!hasWebGPU) return loadAndWarmModel(definition, 'wasm');
@@ -139,7 +139,7 @@ async function loadModel(
   }
 }
 
-async function initializeModels(): Promise<LoadedModels> {
+async function initializeModels(definitions: ImageModelDefinition[]): Promise<LoadedModels> {
   let hasWebGPU = false;
   const gpu = (navigator as NavigatorWithWebGPU).gpu;
   if (gpu) {
@@ -153,7 +153,7 @@ async function initializeModels(): Promise<LoadedModels> {
   const models: LoadedModel[] = [];
   const failures: ModelFailure[] = [];
 
-  for (const definition of IMAGE_MODELS) {
+  for (const definition of definitions) {
     try {
       models.push(await loadModel(definition, hasWebGPU));
     } catch (error) {
@@ -166,9 +166,9 @@ async function initializeModels(): Promise<LoadedModels> {
   return { models, failures };
 }
 
-function getLoadedModels(): Promise<LoadedModels> {
+function getLoadedModels(definitions = DEFAULT_IMAGE_MODELS): Promise<LoadedModels> {
   if (!loadedModelsPromise) {
-    loadedModelsPromise = initializeModels().catch((error: unknown) => {
+    loadedModelsPromise = initializeModels(definitions).catch((error: unknown) => {
       loadedModelsPromise = null;
       throw error;
     });
@@ -252,7 +252,7 @@ workerScope.addEventListener('message', async (event) => {
 
   try {
     if (event.data.type === 'preload') {
-      const loaded = await getLoadedModels();
+      const loaded = await getLoadedModels(event.data.models);
       if (loaded.models.length === 0) {
         throw new Error(
           `No image detectors loaded. ${loaded.failures.map(({ name, error }) => `${name}: ${error}`).join(' | ')}`,

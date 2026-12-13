@@ -1,5 +1,9 @@
-import type { ModelDevice } from '@/lib/imageClassifierConfig';
-import { IMAGE_MODEL_DTYPE } from '@/lib/imageClassifierConfig';
+import {
+  readSelectedImageModels,
+  type ImageModelDefinition,
+  type ModelDevice,
+  type ModelDType,
+} from '@/lib/imageClassifierConfig';
 
 export type RawClassification = {
   label: string;
@@ -10,7 +14,7 @@ export type ModelRuntimeInfo = {
   modelId: string;
   name: string;
   configNameOrPath: string | null;
-  dtype: typeof IMAGE_MODEL_DTYPE;
+  dtype: ModelDType;
   device: ModelDevice;
   id2label: Record<string, string>;
 };
@@ -31,7 +35,7 @@ export type EnsembleClassificationResult = {
 };
 
 type WorkerRequest =
-  | { id: number; type: 'preload' }
+  | { id: number; type: 'preload'; models: ImageModelDefinition[] }
   | { id: number; type: 'classify'; image: Blob };
 
 type WorkerResponse =
@@ -101,8 +105,14 @@ function sendWorkerRequest(request: WorkerRequest): Promise<WorkerResponse> {
   });
 }
 
-export async function preloadImageClassifier(): Promise<void> {
-  const response = await sendWorkerRequest({ id: ++nextRequestId, type: 'preload' });
+export async function preloadImageClassifier(
+  models: ImageModelDefinition[] = readSelectedImageModels(),
+): Promise<void> {
+  const response = await sendWorkerRequest({
+    id: ++nextRequestId,
+    type: 'preload',
+    models,
+  });
   if (response.success === false) throw new Error(response.error);
   if (!response.models) throw new Error('The image worker did not report its loaded models.');
   console.info('Image detector models loaded:', response.models);
