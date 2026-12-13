@@ -2,6 +2,7 @@ import { motion } from 'framer-motion';
 import { HeroScene } from './HeroScene';
 import { Button } from '@/components/ui/button';
 import { Shield, Zap, ArrowDown } from 'lucide-react';
+import { scrollToAnalyzer } from '@/lib/scrollToAnalyzer';
 
 export function HeroSection() {
   return (
@@ -58,7 +59,7 @@ export function HeroSection() {
           transition={{ duration: 0.8, delay: 0.8 }}
           className="flex flex-col sm:flex-row gap-4 justify-center items-center"
         >
-          <Button variant="hero" size="xl">
+          <Button variant="hero" size="xl" onClick={scrollToAnalyzer}>
             <Zap className="w-5 h-5 mr-2" />
             Start Analysis
           </Button>

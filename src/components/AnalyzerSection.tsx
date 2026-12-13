@@ -363,7 +363,7 @@ export function AnalyzerSection() {
       : { label: 'Uncertain', className: 'border-primary/50 bg-primary/10 text-primary' };
 
   return (
-    <section id="analyzer" className="py-24 relative">
+    <section id="analyzer" className="scroll-mt-24 py-24 relative">
       <div className="container mx-auto px-4">
         <motion.div
           initial={{ opacity: 0, y: 30 }}

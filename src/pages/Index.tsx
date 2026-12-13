@@ -18,9 +18,7 @@ const Index = () => {
         <Navbar />
         <main>
           <HeroSection />
-          <div id="analyzer">
-            <AnalyzerSection />
-          </div>
+          <AnalyzerSection />
           <div id="how-it-works">
             <HowItWorksSection />
           </div>

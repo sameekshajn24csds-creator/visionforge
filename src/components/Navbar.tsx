@@ -1,9 +1,10 @@
 import { motion } from 'framer-motion';
 import { Shield, Menu, X, LogOut, History, User } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { Link, useNavigate } from 'react-router-dom';
+import { scrollToAnalyzer } from '@/lib/scrollToAnalyzer';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -20,6 +21,12 @@ export function Navbar() {
   const handleSignOut = async () => {
     await signOut();
     navigate('/');
+  };
+
+  const handleAnalyzerClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    setIsOpen(false);
+    scrollToAnalyzer();
   };
 
   return (
@@ -43,7 +50,7 @@ export function Navbar() {
 
           {/* Desktop Nav */}
           <div className="hidden md:flex items-center gap-8">
-            <a href="#analyzer" className="text-sm text-muted-foreground hover:text-primary transition-colors">
+            <a href="#analyzer" onClick={handleAnalyzerClick} className="text-sm text-muted-foreground hover:text-primary transition-colors">
               Analyzer
             </a>
             <a href="#how-it-works" className="text-sm text-muted-foreground hover:text-primary transition-colors">
@@ -74,7 +81,7 @@ export function Navbar() {
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (
-              <Button variant="neon" size="sm" onClick={() => navigate('/auth')}>
+              <Button variant="neon" size="sm" onClick={scrollToAnalyzer}>
                 Get Started
               </Button>
             )}
@@ -97,7 +104,7 @@ export function Navbar() {
             className="glass-card mt-2 p-4 md:hidden"
           >
             <div className="flex flex-col gap-4">
-              <a href="#analyzer" className="text-sm text-muted-foreground hover:text-primary transition-colors py-2">
+              <a href="#analyzer" onClick={handleAnalyzerClick} className="text-sm text-muted-foreground hover:text-primary transition-colors py-2">
                 Analyzer
               </a>
               <a href="#how-it-works" className="text-sm text-muted-foreground hover:text-primary transition-colors py-2">
@@ -119,7 +126,7 @@ export function Navbar() {
                   </Button>
                 </>
               ) : (
-                <Button variant="neon" size="sm" className="w-full" onClick={() => navigate('/auth')}>
+                <Button variant="neon" size="sm" className="w-full" onClick={scrollToAnalyzer}>
                   Get Started
                 </Button>
               )}
