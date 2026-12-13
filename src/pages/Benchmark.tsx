@@ -86,6 +86,12 @@ type ImageListResponse = {
 };
 
 const BENCHMARK_IMAGES_PER_CLASS = 10;
+const BENCHMARK_SESSION_KEY = 'visionforge.benchmark-run';
+
+type SavedBenchmarkRun = {
+  datasetKey: string;
+  rows: BenchmarkRow[];
+};
 
 function createCandidateId(id: string, dtype: ModelDType): string {
   return `${id}:${dtype}`;
@@ -101,6 +107,81 @@ function getInitialRows(): BenchmarkRow[] {
       status: 'pending',
     })),
   );
+}
+
+function getDatasetKey(images: DatasetImage[]): string {
+  return images
+    .map(({ expected, url }) => `${expected}:${url}`)
+    .sort()
+    .join('|');
+}
+
+function isBenchmarkRow(value: unknown): value is BenchmarkRow {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Partial<BenchmarkRow>;
+  return (
+    typeof row.candidateId === 'string' &&
+    typeof row.modelId === 'string' &&
+    typeof row.modelName === 'string' &&
+    (row.dtype === 'q8' || row.dtype === 'fp32') &&
+    ['pending', 'loading', 'warming', 'running', 'complete', 'failed'].includes(row.status ?? '')
+  );
+}
+
+function readSavedRows(datasetKey: string): BenchmarkRow[] | null {
+  try {
+    const stored = window.sessionStorage.getItem(BENCHMARK_SESSION_KEY);
+    if (!stored) return null;
+
+    const parsed: unknown = JSON.parse(stored);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const savedRun = parsed as Partial<SavedBenchmarkRun>;
+    if (
+      savedRun.datasetKey !== datasetKey ||
+      !Array.isArray(savedRun.rows) ||
+      !savedRun.rows.every(isBenchmarkRow)
+    ) {
+      return null;
+    }
+
+    const templates = getInitialRows();
+    if (savedRun.rows.length !== templates.length) return null;
+
+    return templates.map((template) => {
+      const savedRow = savedRun.rows?.find(({ candidateId }) => candidateId === template.candidateId);
+      if (!savedRow) return template;
+
+      const completedStatus = savedRow.status === 'complete' || savedRow.status === 'failed';
+      return {
+        ...template,
+        ...savedRow,
+        status: completedStatus ? savedRow.status : 'pending',
+        imageIndex: undefined,
+        imageCount: undefined,
+      };
+    });
+  } catch (error) {
+    console.warn('Could not restore the previous benchmark progress.', error);
+    return null;
+  }
+}
+
+function getWinningModels(rows: BenchmarkRow[]): ImageModelDefinition[] {
+  return rows
+    .filter((row) => row.status === 'complete' && row.accuracy !== undefined && row.averageSeconds !== undefined)
+    .sort((left, right) =>
+      (right.accuracy ?? 0) - (left.accuracy ?? 0) ||
+      (left.averageSeconds ?? Infinity) - (right.averageSeconds ?? Infinity),
+    )
+    .filter((row, index, availableRows) =>
+      availableRows.findIndex(({ modelId }) => modelId === row.modelId) === index,
+    )
+    .slice(0, 1)
+    .map(({ modelId, modelName, dtype }) => ({
+      id: modelId,
+      name: modelName,
+      dtype,
+    }));
 }
 
 export default function Benchmark() {
@@ -128,10 +209,12 @@ export default function Benchmark() {
       const response = await fetch('/__benchmark/images');
       if (!response.ok) throw new Error(`Image list request failed with HTTP ${response.status}.`);
       const listedImages = await response.json() as ImageListResponse;
-      setImages([
+      const dataset = [
         ...listedImages.real.map(({ name, url }) => ({ name, url, expected: 'real' as const })),
         ...listedImages.ai.map(({ name, url }) => ({ name, url, expected: 'ai' as const })),
-      ]);
+      ];
+      setImages(dataset);
+      setRows(readSavedRows(getDatasetKey(dataset)) ?? getInitialRows());
     } catch (loadError) {
       const message = loadError instanceof Error ? loadError.message : String(loadError);
       setError(message);
@@ -145,6 +228,18 @@ export default function Benchmark() {
   }, [loadImages]);
 
   useEffect(() => () => workerRef.current?.terminate(), []);
+
+  useEffect(() => {
+    if (images.length === 0) return;
+    try {
+      window.sessionStorage.setItem(
+        BENCHMARK_SESSION_KEY,
+        JSON.stringify({ datasetKey: getDatasetKey(images), rows } satisfies SavedBenchmarkRun),
+      );
+    } catch (saveError) {
+      console.warn('Could not save benchmark progress in this browser session.', saveError);
+    }
+  }, [images, rows]);
 
   const handleWorkerMessage = useCallback((event: MessageEvent<WorkerMessage>) => {
     const message = event.data;
@@ -192,8 +287,22 @@ export default function Benchmark() {
       return;
     }
 
+    const allCandidates = MODEL_CANDIDATES.flatMap((candidate) =>
+      DTYPE_OPTIONS.map((dtype) => ({
+        ...candidate,
+        dtype,
+      })),
+    );
+    const pendingCandidateIds = new Set(
+      rows.filter(({ status }) => status === 'pending').map(({ candidateId }) => candidateId),
+    );
+    const restartCompletedRun = pendingCandidateIds.size === 0;
+    const candidates = restartCompletedRun
+      ? allCandidates
+      : allCandidates.filter(({ id, dtype }) => pendingCandidateIds.has(createCandidateId(id, dtype)));
+
     setError(null);
-    setRows(getInitialRows());
+    if (restartCompletedRun) setRows(getInitialRows());
     setSelectedModels([]);
     setIsRunning(true);
     setActiveCandidate(null);
@@ -206,49 +315,35 @@ export default function Benchmark() {
     worker.addEventListener('message', handleWorkerMessage);
     worker.addEventListener('error', handleWorkerError);
 
-    const candidates = MODEL_CANDIDATES.flatMap((candidate) =>
-      DTYPE_OPTIONS.map((dtype) => ({
-        ...candidate,
-        dtype,
-      })),
-    );
     worker.postMessage({ type: 'run', candidates, images });
   };
 
+  const allRowsComplete =
+    rows.length > 0 &&
+    rows.every(({ status }) => status === 'complete' || status === 'failed');
+
   useEffect(() => {
-    if (!isRunning || !rows.every(({ status }) => status === 'complete' || status === 'failed')) return;
+    if (!isRunning || !allRowsComplete) return;
 
     setIsRunning(false);
     setActiveCandidate(null);
     workerRef.current?.terminate();
     workerRef.current = null;
+  }, [allRowsComplete, isRunning]);
 
-    const winners = rows
-      .filter((row) => row.status === 'complete' && row.accuracy !== undefined && row.averageSeconds !== undefined)
-      .sort((left, right) =>
-        (right.accuracy ?? 0) - (left.accuracy ?? 0) ||
-        (left.averageSeconds ?? Infinity) - (right.averageSeconds ?? Infinity),
-      )
-      .filter((row, index, availableRows) =>
-        availableRows.findIndex(({ modelId }) => modelId === row.modelId) === index,
-      )
-      .slice(0, 2)
-      .map(({ modelId, modelName, dtype }) => ({
-        id: modelId,
-        name: modelName,
-        dtype,
-      }));
+  useEffect(() => {
+    if (!allRowsComplete) return;
+    const winners = getWinningModels(rows);
+    if (winners.length === 0) return;
 
-    if (winners.length > 0) {
-      try {
-        saveSelectedImageModels(winners);
-        setSelectedModels(winners);
-      } catch (saveError) {
-        const message = saveError instanceof Error ? saveError.message : String(saveError);
-        setError(`Benchmark finished, but the winning model selection could not be saved: ${message}`);
-      }
+    try {
+      saveSelectedImageModels(winners);
+      setSelectedModels(winners);
+    } catch (saveError) {
+      const message = saveError instanceof Error ? saveError.message : String(saveError);
+      setError(`Benchmark finished, but the winning model selection could not be saved: ${message}`);
     }
-  }, [isRunning, rows]);
+  }, [allRowsComplete, rows]);
 
   const canRun =
     !isLoadingImages &&
@@ -405,7 +500,7 @@ export default function Benchmark() {
           <section className="glass-card space-y-3 p-5" aria-live="polite">
             <h2 className="text-lg font-semibold">Saved for the analyzer</h2>
             <p className="text-sm text-muted-foreground">
-              Best measured candidates, ranked by accuracy then speed, are saved. Reload the analyzer to use:
+              The best measured candidate, ranked by accuracy then speed, is saved. Reload the analyzer to use:
             </p>
             <ul className="space-y-1 text-sm">
               {selectedModels.map((model) => (

@@ -26,3 +26,6 @@ dist-ssr
 .env
 .env.local
 node_modules
+
+# Local benchmark images may contain private photos
+public/test-images/

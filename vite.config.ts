@@ -55,9 +55,15 @@ export default defineConfig(({ mode }) => ({
   worker: {
     format: "es",
   },
+  optimizeDeps: {
+    include: ["@huggingface/transformers"],
+  },
   server: {
     host: "::",
     port: 8080,
+    watch: {
+      ignored: ["**/public/test-images/**"],
+    },
   },
   plugins: [
     react(),
