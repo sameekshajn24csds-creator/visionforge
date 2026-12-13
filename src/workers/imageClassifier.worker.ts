@@ -1,10 +1,11 @@
 import type { ImageClassificationPipeline } from '@huggingface/transformers';
 import {
+  IMAGE_MODELS,
   IMAGE_MODEL_DTYPE,
-  IMAGE_MODEL_ID,
   mapModelLabelToClass,
   type ModelDevice,
 } from '@/lib/imageClassifierConfig';
+
 const WARMUP_IMAGE_SIZE = 224;
 
 type RawClassification = {
@@ -14,14 +15,33 @@ type RawClassification = {
 
 type ModelRuntimeInfo = {
   modelId: string;
+  name: string;
   configNameOrPath: string | null;
   dtype: typeof IMAGE_MODEL_DTYPE;
   device: ModelDevice;
   id2label: Record<string, string>;
 };
 
+type ModelClassification = ModelRuntimeInfo & {
+  predictions: RawClassification[];
+};
+
+type ModelFailure = {
+  modelId: string;
+  name: string;
+  error: string;
+};
+
+type ModelDefinition = (typeof IMAGE_MODELS)[number];
+
 type LoadedModel = ModelRuntimeInfo & {
+  definition: ModelDefinition;
   classifier: ImageClassificationPipeline;
+};
+
+type LoadedModels = {
+  models: LoadedModel[];
+  failures: ModelFailure[];
 };
 
 type WorkerRequest =
@@ -29,7 +49,13 @@ type WorkerRequest =
   | { id: number; type: 'classify'; image: Blob };
 
 type WorkerResponse =
-  | { id: number; success: true; result?: ModelRuntimeInfo; predictions?: RawClassification[] }
+  | {
+      id: number;
+      success: true;
+      models?: ModelRuntimeInfo[];
+      predictions?: ModelClassification[];
+      failures?: ModelFailure[];
+    }
   | { id: number; success: false; error: string };
 
 type WorkerScope = typeof globalThis & {
@@ -47,12 +73,18 @@ type NavigatorWithWebGPU = Navigator & {
 };
 
 const workerScope = globalThis as WorkerScope;
-let loadedModelPromise: Promise<LoadedModel> | null = null;
-let wasmFallbackPromise: Promise<LoadedModel> | null = null;
+let loadedModelsPromise: Promise<LoadedModels> | null = null;
 
-async function loadAndWarmModel(device: ModelDevice): Promise<LoadedModel> {
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function loadAndWarmModel(
+  definition: ModelDefinition,
+  device: ModelDevice,
+): Promise<LoadedModel> {
   const { pipeline } = await import('@huggingface/transformers');
-  const classifier = await pipeline('image-classification', IMAGE_MODEL_ID, {
+  const classifier = await pipeline('image-classification', definition.id, {
     dtype: IMAGE_MODEL_DTYPE,
     device,
   });
@@ -62,10 +94,10 @@ async function loadAndWarmModel(device: ModelDevice): Promise<LoadedModel> {
     id2label?: Record<string, string>;
   };
   const id2label = modelConfig.id2label;
-  if (!id2label) throw new Error('The loaded image model has no id2label configuration.');
+  if (!id2label) throw new Error('The model has no id2label configuration.');
   const mappedClasses = Object.values(id2label).map(mapModelLabelToClass);
   if (!mappedClasses.includes('ai') || !mappedClasses.includes('real')) {
-    throw new Error(`The loaded model has unsupported labels: ${JSON.stringify(id2label)}`);
+    throw new Error(`The model has unsupported labels: ${JSON.stringify(id2label)}`);
   }
 
   const warmupCanvas = new OffscreenCanvas(WARMUP_IMAGE_SIZE, WARMUP_IMAGE_SIZE);
@@ -77,7 +109,9 @@ async function loadAndWarmModel(device: ModelDevice): Promise<LoadedModel> {
 
   return {
     classifier,
-    modelId: IMAGE_MODEL_ID,
+    definition,
+    modelId: definition.id,
+    name: definition.name,
     configNameOrPath: modelConfig._name_or_path ?? null,
     dtype: IMAGE_MODEL_DTYPE,
     device,
@@ -85,10 +119,29 @@ async function loadAndWarmModel(device: ModelDevice): Promise<LoadedModel> {
   };
 }
 
-async function initializeModel(): Promise<LoadedModel> {
-  const gpu = (navigator as NavigatorWithWebGPU).gpu;
-  let hasWebGPU = false;
+async function loadModel(
+  definition: ModelDefinition,
+  hasWebGPU: boolean,
+): Promise<LoadedModel> {
+  if (!hasWebGPU) return loadAndWarmModel(definition, 'wasm');
 
+  try {
+    return await loadAndWarmModel(definition, 'webgpu');
+  } catch (webgpuError) {
+    console.warn(`${definition.name} could not initialize with WebGPU; falling back to WASM.`, webgpuError);
+    try {
+      return await loadAndWarmModel(definition, 'wasm');
+    } catch (wasmError) {
+      throw new Error(
+        `WebGPU failed: ${getErrorMessage(webgpuError)}; WASM failed: ${getErrorMessage(wasmError)}`,
+      );
+    }
+  }
+}
+
+async function initializeModels(): Promise<LoadedModels> {
+  let hasWebGPU = false;
+  const gpu = (navigator as NavigatorWithWebGPU).gpu;
   if (gpu) {
     try {
       hasWebGPU = Boolean(await gpu.requestAdapter());
@@ -97,56 +150,101 @@ async function initializeModel(): Promise<LoadedModel> {
     }
   }
 
-  if (hasWebGPU) {
+  const models: LoadedModel[] = [];
+  const failures: ModelFailure[] = [];
+
+  for (const definition of IMAGE_MODELS) {
     try {
-      return await loadAndWarmModel('webgpu');
+      models.push(await loadModel(definition, hasWebGPU));
     } catch (error) {
-      console.warn('WebGPU model initialization failed; falling back to WASM.', error);
+      const message = getErrorMessage(error);
+      console.error(`Could not load ${definition.name} (${definition.id}):`, error);
+      failures.push({ modelId: definition.id, name: definition.name, error: message });
     }
   }
 
-  return loadAndWarmModel('wasm');
+  return { models, failures };
 }
 
-function getLoadedModel(): Promise<LoadedModel> {
-  if (!loadedModelPromise) {
-    loadedModelPromise = initializeModel().catch((error: unknown) => {
-      loadedModelPromise = null;
+function getLoadedModels(): Promise<LoadedModels> {
+  if (!loadedModelsPromise) {
+    loadedModelsPromise = initializeModels().catch((error: unknown) => {
+      loadedModelsPromise = null;
       throw error;
     });
   }
-  return loadedModelPromise;
+  return loadedModelsPromise;
 }
 
-function getWasmFallback(): Promise<LoadedModel> {
-  if (!wasmFallbackPromise) {
-    wasmFallbackPromise = loadAndWarmModel('wasm').catch((error: unknown) => {
-      wasmFallbackPromise = null;
-      throw error;
-    });
+async function classify(image: Blob): Promise<{
+  predictions: ModelClassification[];
+  failures: ModelFailure[];
+}> {
+  const loaded = await getLoadedModels();
+  if (loaded.models.length === 0) {
+    throw new Error(
+      `No image detectors loaded. ${loaded.failures.map(({ name, error }) => `${name}: ${error}`).join(' | ')}`,
+    );
   }
-  return wasmFallbackPromise;
-}
 
-async function classify(
-  image: Blob,
-): Promise<{ model: ModelRuntimeInfo; predictions: RawClassification[] }> {
-  const loadedModel = await getLoadedModel();
+  const outcomes = await Promise.all(loaded.models.map(async (model, index) => {
+    try {
+      return {
+        model,
+        predictions: await model.classifier(image, { top_k: null }),
+      };
+    } catch (inferenceError) {
+      if (model.device === 'wasm') {
+        return {
+          failure: {
+            modelId: model.modelId,
+            name: model.name,
+            error: getErrorMessage(inferenceError),
+          } satisfies ModelFailure,
+        };
+      }
 
-  try {
-    const predictions = await loadedModel.classifier(image, { top_k: null });
-    const { classifier: _classifier, ...model } = loadedModel;
-    return { model, predictions };
-  } catch (error) {
-    if (loadedModel.device === 'wasm') throw error;
+      console.warn(`${model.name} WebGPU inference failed; retrying with WASM.`, inferenceError);
+      try {
+        const fallbackModel = await loadAndWarmModel(model.definition, 'wasm');
+        loaded.models[index] = fallbackModel;
+        return {
+          model: fallbackModel,
+          predictions: await fallbackModel.classifier(image, { top_k: null }),
+        };
+      } catch (fallbackError) {
+        return {
+          failure: {
+            modelId: model.modelId,
+            name: model.name,
+            error: `WebGPU inference failed: ${getErrorMessage(inferenceError)}; WASM fallback failed: ${getErrorMessage(fallbackError)}`,
+          } satisfies ModelFailure,
+        };
+      }
+    }
+  }));
 
-    console.warn('WebGPU inference failed; retrying with WASM.', error);
-    const fallbackModel = await getWasmFallback();
-    loadedModelPromise = Promise.resolve(fallbackModel);
-    const predictions = await fallbackModel.classifier(image, { top_k: null });
-    const { classifier: _classifier, ...model } = fallbackModel;
-    return { model, predictions };
+  const predictions: ModelClassification[] = [];
+  const failures = [...loaded.failures];
+  for (const outcome of outcomes) {
+    if ('failure' in outcome) {
+      failures.push(outcome.failure);
+    } else {
+      const { classifier: _classifier, definition: _definition, ...model } = outcome.model;
+      predictions.push({
+        ...model,
+        predictions: outcome.predictions,
+      });
+    }
   }
+
+  if (predictions.length === 0) {
+    throw new Error(
+      `All image detectors failed during inference. ${failures.map(({ name, error }) => `${name}: ${error}`).join(' | ')}`,
+    );
+  }
+
+  return { predictions, failures };
 }
 
 workerScope.addEventListener('message', async (event) => {
@@ -154,18 +252,28 @@ workerScope.addEventListener('message', async (event) => {
 
   try {
     if (event.data.type === 'preload') {
-      const { classifier: _classifier, ...result } = await getLoadedModel();
-      workerScope.postMessage({ id, success: true, result });
+      const loaded = await getLoadedModels();
+      if (loaded.models.length === 0) {
+        throw new Error(
+          `No image detectors loaded. ${loaded.failures.map(({ name, error }) => `${name}: ${error}`).join(' | ')}`,
+        );
+      }
+      workerScope.postMessage({
+        id,
+        success: true,
+        models: loaded.models.map(({ classifier: _classifier, definition: _definition, ...model }) => model),
+        failures: loaded.failures,
+      });
       return;
     }
 
-    const { model, predictions } = await classify(event.data.image);
-    workerScope.postMessage({ id, success: true, result: model, predictions });
+    const result = await classify(event.data.image);
+    workerScope.postMessage({ id, success: true, ...result });
   } catch (error) {
     workerScope.postMessage({
       id,
       success: false,
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
   }
 });

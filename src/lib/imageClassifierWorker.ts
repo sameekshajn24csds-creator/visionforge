@@ -8,6 +8,7 @@ export type RawClassification = {
 
 export type ModelRuntimeInfo = {
   modelId: string;
+  name: string;
   configNameOrPath: string | null;
   dtype: typeof IMAGE_MODEL_DTYPE;
   device: ModelDevice;
@@ -18,12 +19,29 @@ export type ClassificationResult = ModelRuntimeInfo & {
   predictions: RawClassification[];
 };
 
+export type ClassificationFailure = {
+  modelId: string;
+  name: string;
+  error: string;
+};
+
+export type EnsembleClassificationResult = {
+  predictions: ClassificationResult[];
+  failures: ClassificationFailure[];
+};
+
 type WorkerRequest =
   | { id: number; type: 'preload' }
   | { id: number; type: 'classify'; image: Blob };
 
 type WorkerResponse =
-  | { id: number; success: true; result?: ModelRuntimeInfo; predictions?: RawClassification[] }
+  | {
+      id: number;
+      success: true;
+      models?: ModelRuntimeInfo[];
+      predictions?: ClassificationResult[];
+      failures?: ClassificationFailure[];
+    }
   | { id: number; success: false; error: string };
 
 type PendingRequest = {
@@ -86,11 +104,14 @@ function sendWorkerRequest(request: WorkerRequest): Promise<WorkerResponse> {
 export async function preloadImageClassifier(): Promise<void> {
   const response = await sendWorkerRequest({ id: ++nextRequestId, type: 'preload' });
   if (response.success === false) throw new Error(response.error);
-  if (!response.result) throw new Error('The image worker did not report its loaded model.');
-  console.info('Image detector model loaded:', response.result);
+  if (!response.models) throw new Error('The image worker did not report its loaded models.');
+  console.info('Image detector models loaded:', response.models);
+  for (const failure of response.failures ?? []) {
+    console.error(`Image detector ${failure.name} failed to load:`, failure.error);
+  }
 }
 
-export async function classifyImageInWorker(image: Blob): Promise<ClassificationResult> {
+export async function classifyImageInWorker(image: Blob): Promise<EnsembleClassificationResult> {
   const response = await sendWorkerRequest({
     id: ++nextRequestId,
     type: 'classify',
@@ -98,7 +119,6 @@ export async function classifyImageInWorker(image: Blob): Promise<Classification
   });
 
   if (response.success === false) throw new Error(response.error);
-  if (!response.result) throw new Error('The image worker did not report its loaded model.');
-  if (!response.predictions) throw new Error('The image model returned no classification results.');
-  return { ...response.result, predictions: response.predictions };
+  if (!response.predictions) throw new Error('The image worker returned no classification results.');
+  return { predictions: response.predictions, failures: response.failures ?? [] };
 }

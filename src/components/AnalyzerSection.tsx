@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Upload, FileVideo, FileImage, X, Loader2, AlertTriangle, CheckCircle, ChevronDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -14,18 +14,27 @@ import { parse as parseExif } from 'exifr';
 import {
   classifyImageInWorker,
   preloadImageClassifier,
+  type ClassificationFailure,
   type ClassificationResult,
 } from '@/lib/imageClassifierWorker';
 import { mapModelLabelToClass } from '@/lib/imageClassifierConfig';
 
 const TEXT_MIN_LENGTH = 50;
 const TEXT_MAX_LENGTH = 5000;
-const AI_SCORE_THRESHOLD = 0.5;
+const SINGLE_MODEL_AI_THRESHOLD = 0.7;
+const AVERAGE_AI_THRESHOLD = 0.5;
 
 type CameraMetadataStatus = 'found' | 'missing' | 'unavailable';
 type AnalysisStep = 'idle' | 'loading-model' | 'classifying';
 
-type AnalysisResult = ClassificationResult & {
+type ScoredModelResult = ClassificationResult & {
+  aiScore: number;
+  realScore: number;
+};
+
+type AnalysisResult = {
+  models: ScoredModelResult[];
+  failures: ClassificationFailure[];
   verdict: 'ai' | 'real';
   confidence: number;
   aiScore: number;
@@ -44,11 +53,16 @@ function getScoreForClass(
   predictions: ClassificationResult['predictions'],
   imageClass: 'ai' | 'real',
 ): number {
-  const prediction = predictions.find(({ label }) => mapModelLabelToClass(label) === imageClass);
-  if (!prediction || !Number.isFinite(prediction.score) || prediction.score < 0 || prediction.score > 1) {
+  const classPredictions = predictions.filter(({ label }) => mapModelLabelToClass(label) === imageClass);
+  if (
+    classPredictions.length === 0 ||
+    classPredictions.some(({ score }) => !Number.isFinite(score) || score < 0 || score > 1)
+  ) {
     throw new Error(`The image model did not return a valid ${imageClass} score.`);
   }
-  return prediction.score;
+  const score = classPredictions.reduce((total, prediction) => total + prediction.score, 0);
+  if (score > 1.0001) throw new Error(`The image model returned an invalid ${imageClass} score.`);
+  return score;
 }
 
 function getDisplayLabelMapping(label: string): 'fake' | 'real' | 'unmapped' {
@@ -81,6 +95,8 @@ export function AnalyzerSection() {
   const [modelState, setModelState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [isDebugPanelOpen, setIsDebugPanelOpen] = useState(false);
+  const [isRunningImageTest, setIsRunningImageTest] = useState(false);
+  const testImageInputRef = useRef<HTMLInputElement>(null);
   const [activeTab, setActiveTab] = useState('image');
   const [text, setText] = useState('');
   const [isTextAnalyzing, setIsTextAnalyzing] = useState(false);
@@ -167,29 +183,41 @@ export function AnalyzerSection() {
         readCameraMetadata(file),
       ]);
       if (classifications.predictions.length === 0) {
-        throw new Error('The image model returned no classification results.');
+        throw new Error('The image detectors returned no classification results.');
       }
 
-      const labelMapping = Object.entries(classifications.id2label).map(([index, label]) => ({
-        index,
-        label,
-        mapsTo: getDisplayLabelMapping(label),
-      }));
-      console.log('Image detector model:', {
-        modelId: classifications.modelId,
-        dtype: classifications.dtype,
-        device: classifications.device,
-        configNameOrPath: classifications.configNameOrPath,
-      });
-      console.log('Image detector id2label mapping:', labelMapping);
-      console.log('Image detector raw labels and scores:', classifications.predictions);
+      const failures = [...classifications.failures];
+      const models: ScoredModelResult[] = [];
+      for (const model of classifications.predictions) {
+        try {
+          models.push({
+            ...model,
+            aiScore: getScoreForClass(model.predictions, 'ai'),
+            realScore: getScoreForClass(model.predictions, 'real'),
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(`${model.name} returned unusable scores:`, error);
+          failures.push({ modelId: model.modelId, name: model.name, error: message });
+        }
+      }
 
-      const aiScore = getScoreForClass(classifications.predictions, 'ai');
-      const realScore = getScoreForClass(classifications.predictions, 'real');
-      const verdict = aiScore >= AI_SCORE_THRESHOLD ? 'ai' : 'real';
-      const confidence = verdict === 'ai' ? aiScore : realScore;
+      if (models.length === 0) {
+        throw new Error('No image detectors returned usable AI and real scores.');
+      }
+
+      const aiScore = models.reduce((total, model) => total + model.aiScore, 0) / models.length;
+      const realScore = models.reduce((total, model) => total + model.realScore, 0) / models.length;
+      const verdict = models.some(({ aiScore: score }) => score >= SINGLE_MODEL_AI_THRESHOLD)
+        || aiScore >= AVERAGE_AI_THRESHOLD
+        ? 'ai'
+        : 'real';
+      const confidence = verdict === 'ai'
+        ? Math.max(aiScore, ...models.map(({ aiScore: score }) => score))
+        : realScore;
       const data: AnalysisResult = {
-        ...classifications,
+        models,
+        failures,
         verdict,
         confidence,
         aiScore,
@@ -197,6 +225,21 @@ export function AnalyzerSection() {
         analysisTime: performance.now() - analysisStartedAt,
         cameraMetadata,
       };
+
+      for (const model of models) {
+        console.log('Image detector output:', {
+          modelId: model.modelId,
+          name: model.name,
+          dtype: model.dtype,
+          device: model.device,
+          configNameOrPath: model.configNameOrPath,
+          id2label: model.id2label,
+          predictions: model.predictions,
+        });
+      }
+      for (const failure of failures) {
+        console.error(`Image detector ${failure.name} failed:`, failure.error);
+      }
 
       setResult(data);
       if (user) await saveAnalysisToHistory(data);
@@ -207,6 +250,77 @@ export function AnalyzerSection() {
     } finally {
       setIsAnalyzing(false);
       setAnalysisStep('idle');
+    }
+  };
+
+  const runThreeImageTest = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const images = Array.from(event.target.files ?? []);
+    event.target.value = '';
+
+    if (images.length !== 3) {
+      toast.error('Select exactly 3 images for the detector test.');
+      return;
+    }
+    if (images.some((image) => !image.type.startsWith('image/'))) {
+      toast.error('The detector test only accepts image files.');
+      return;
+    }
+
+    setIsRunningImageTest(true);
+    console.group('Image detector 3-image verification');
+    try {
+      const summary: Array<{
+        image: string;
+        model: string;
+        predictions: ClassificationResult['predictions'];
+      }> = [];
+      for (const [index, image] of images.entries()) {
+        const classification = await classifyImageInWorker(image);
+
+        console.group(`Image ${index + 1}: ${image.name}`);
+        for (const model of classification.predictions) {
+          console.group(`${model.name}: ${model.modelId}`);
+          console.log('Model runtime:', {
+            configNameOrPath: model.configNameOrPath,
+            device: model.device,
+            dtype: model.dtype,
+          });
+          console.log('Config id2label and fake/real mapping:', Object.entries(model.id2label).map(([labelId, label]) => ({
+            labelId,
+            label,
+            mapsTo: getDisplayLabelMapping(label),
+          })));
+          console.log('Raw output labels and scores:', model.predictions);
+          console.table(model.predictions.map(({ label, score }) => ({
+            label,
+            score,
+            mapsTo: getDisplayLabelMapping(label),
+          })));
+          console.groupEnd();
+          summary.push({
+            image: image.name,
+            model: model.name,
+            predictions: model.predictions,
+          });
+        }
+        for (const failure of classification.failures) {
+          console.error(`${failure.name} failed:`, failure.error);
+        }
+        console.groupEnd();
+      }
+
+      console.table(summary.map(({ image, model, predictions }) => ({
+        image,
+        model,
+        ...Object.fromEntries(predictions.map(({ label, score }) => [label, score])),
+      })));
+      toast.success('3-image detector test complete. See the console for raw scores.');
+    } catch (error) {
+      console.error('3-image detector test failed:', error);
+      toast.error(error instanceof Error ? error.message : 'The 3-image detector test failed.');
+    } finally {
+      console.groupEnd();
+      setIsRunningImageTest(false);
     }
   };
 
@@ -378,15 +492,35 @@ export function AnalyzerSection() {
                             )}
                             <h3 className="font-display text-2xl font-bold">
                               {result.verdict === 'ai'
-                                ? `AI-GENERATED / FAKE (${(result.aiScore * 100).toFixed(0)}%)`
+                                ? `AI-GENERATED (${(result.confidence * 100).toFixed(0)}%)`
                                 : `REAL (${(result.realScore * 100).toFixed(0)}%)`}
                             </h3>
                           </div>
                         </div>
 
+                        <div className="space-y-1 break-words text-xs text-muted-foreground">
+                          {result.models.map((model) => (
+                            <p key={model.modelId}>
+                              <span className="font-medium">{model.name}</span>
+                              {' '}
+                              <code>{model.modelId}</code>
+                              {' · '}
+                              {model.predictions
+                                .map(({ label, score }) => `${label}: ${score.toFixed(2)}`)
+                                .join(' | ')}
+                            </p>
+                          ))}
+                          {result.failures.map((failure) => (
+                            <p key={failure.modelId}>
+                              <span className="font-medium">{failure.name}</span>
+                              {`: unavailable - ${failure.error}`}
+                            </p>
+                          ))}
+                        </div>
+
                         <div className="space-y-2">
                           <div className="flex items-center justify-between text-sm">
-                            <span className="font-medium">Model confidence</span>
+                            <span className="font-medium">Ensemble confidence</span>
                             <span className="text-muted-foreground">
                               {(result.confidence * 100).toFixed(1)}%
                             </span>
@@ -418,30 +552,60 @@ export function AnalyzerSection() {
                             <ChevronDown className={`h-4 w-4 transition-transform ${isDebugPanelOpen ? 'rotate-180' : ''}`} />
                           </CollapsibleTrigger>
                           <CollapsibleContent className="space-y-2 border-t border-border/60 px-3 py-3 text-xs">
-                            <p>
-                              Model ID: <code className="break-all">{result.modelId}</code>
-                            </p>
-                            <p>
-                              Runtime: {result.device === 'webgpu' ? 'WebGPU' : 'WASM fallback'} · {result.dtype}
-                            </p>
-                            <p>
-                              Model config name: <code className="break-all">{result.configNameOrPath ?? 'not set'}</code>
-                            </p>
-                            <div>
-                              <p className="mb-1 font-medium">Config id2label and mapping</p>
-                              {Object.entries(result.id2label).map(([index, label]) => (
-                                <p key={index}>
-                                  {index}: {label} → {getDisplayLabelMapping(label)}
+                            {result.models.map((model) => (
+                              <div key={model.modelId} className="space-y-1">
+                                <p className="font-medium">{model.name}</p>
+                                <p>
+                                  Model ID: <code className="break-all">{model.modelId}</code>
                                 </p>
-                              ))}
-                            </div>
-                            <div>
-                              <p className="mb-1 font-medium">Raw output labels and scores</p>
-                              {result.predictions.map(({ label, score }, index) => (
-                                <p key={`${label}-${index}`}>
-                                  {label}: {score.toFixed(6)} → {getDisplayLabelMapping(label)}
+                                <p>
+                                  Runtime: {model.device === 'webgpu' ? 'WebGPU' : 'WASM'} · {model.dtype}
                                 </p>
-                              ))}
+                                <p>
+                                  Model config name: <code className="break-all">{model.configNameOrPath ?? 'not set'}</code>
+                                </p>
+                                <div>
+                                  <p className="mb-1 font-medium">Config id2label and mapping</p>
+                                  {Object.entries(model.id2label).map(([index, label]) => (
+                                    <p key={index}>
+                                      {index}: {label} → {getDisplayLabelMapping(label)}
+                                    </p>
+                                  ))}
+                                </div>
+                                <div>
+                                  <p className="mb-1 font-medium">Raw output labels and scores</p>
+                                  {model.predictions.map(({ label, score }, index) => (
+                                    <p key={`${label}-${index}`}>
+                                      {label}: {score.toFixed(6)} → {getDisplayLabelMapping(label)}
+                                    </p>
+                                  ))}
+                                </div>
+                              </div>
+                            ))}
+                            {result.failures.map((failure) => (
+                              <p key={failure.modelId}>
+                                {failure.name} ({failure.modelId}) failed: {failure.error}
+                              </p>
+                            ))}
+                            <div className="space-y-1 border-t border-border/60 pt-2">
+                              <p>Select exactly 3 images, including a real photo and an AI-generated image, to log their raw scores.</p>
+                              <input
+                                ref={testImageInputRef}
+                                type="file"
+                                accept="image/*"
+                                multiple
+                                className="hidden"
+                                onChange={runThreeImageTest}
+                              />
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={isRunningImageTest}
+                                onClick={() => testImageInputRef.current?.click()}
+                              >
+                                {isRunningImageTest ? 'Testing images...' : 'Run 3-image console test'}
+                              </Button>
                             </div>
                           </CollapsibleContent>
                         </Collapsible>
