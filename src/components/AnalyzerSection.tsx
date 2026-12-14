@@ -10,7 +10,6 @@ import { toast } from 'sonner';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
 import { useNavigate } from 'react-router-dom';
-import { parse as parseExif } from 'exifr';
 import {
   classifyImageInWorker,
   preloadImageClassifier,
@@ -18,15 +17,54 @@ import {
   type ClassificationResult,
 } from '@/lib/imageClassifierWorker';
 import {
-  AI_DETECTION_THRESHOLD,
+  DEFAULT_IMAGE_MODELS,
   mapModelLabelToClass,
+  type ModelDevice,
 } from '@/lib/imageClassifierConfig';
+import { classifyTextInWorker } from '@/lib/textClassifierWorker';
+import {
+  TEXT_CLASSIFIER_MODEL_ID,
+  TEXT_CLASSIFIER_MODEL_IDS,
+} from '@/lib/textClassifierConfig';
+import { calculateSentenceVariation, estimateAiTextScore } from '@/lib/textHeuristic';
+import {
+  readImageMetadata,
+  scanProvenanceMarkers,
+  type CameraMetadataStatus,
+} from '@/lib/imageMetadata';
 
 const TEXT_MIN_LENGTH = 50;
 const TEXT_MAX_LENGTH = 5000;
+const TEXT_AI_SCORE_CUTOFF = 0.5;
+const VIDEO_FRAME_COUNT = 8;
+const VIDEO_MAX_SIZE_BYTES = 50 * 1024 * 1024;
+const VIDEO_AI_SCORE_CUTOFF = 0.5;
+const IMAGE_AI_SCORE_CUTOFF = 0.5;
+const PROVENANCE_CONFIDENCE = 0.95;
+const VIDEO_FRAME_MAX_DIMENSION = 1024;
+const SUPPORTED_VIDEO_EXTENSION = /\.(mp4|webm|mov)$/i;
+const SMOGY_MODEL_ID = 'onnx-community/SMOGY-Ai-images-detector-ONNX';
 
-type CameraMetadataStatus = 'found' | 'missing' | 'unavailable';
 type AnalysisStep = 'idle' | 'loading-model' | 'classifying';
+type VideoFrameResult = {
+  index: number;
+  timeSeconds: number;
+  aiScore: number;
+  preview: string;
+  device: ModelDevice;
+};
+
+type VideoAnalysisResult = {
+  verdict: 'ai' | 'real';
+  averageAiScore: number;
+  confidence: number;
+  temporalConsistency: number;
+  frames: VideoFrameResult[];
+  analysisTime: number;
+  metadataFindings: string[];
+  aiProvenanceReasons: string[];
+  hasCameraMetadata: boolean;
+};
 
 type ScoredModelResult = ClassificationResult & {
   aiScore: number;
@@ -42,12 +80,20 @@ type AnalysisResult = {
   realScore: number;
   analysisTime: number;
   cameraMetadata: CameraMetadataStatus;
+  hasCameraMetadata: boolean;
+  metadataFindings: string[];
+  aiProvenanceReasons: string[];
 };
 
 type TextAnalysisResult = {
-  verdict: 'human' | 'ai' | 'uncertain';
+  verdict: 'human' | 'ai';
+  aiScore: number;
   confidence: number;
-  reasons: string[];
+  sentenceVariation: number;
+  modelId: string;
+  device?: ModelDevice;
+  source: 'model' | 'heuristic';
+  modelError?: string;
 };
 
 function getScoreForClass(
@@ -72,30 +118,160 @@ function getDisplayLabelMapping(label: string): 'fake' | 'real' | 'unmapped' {
   return mappedClass ?? 'unmapped';
 }
 
-async function readCameraMetadata(file: File): Promise<CameraMetadataStatus> {
-  try {
-    const metadata: unknown = await parseExif(file, ['Make', 'Model']);
-    if (!metadata || typeof metadata !== 'object') return 'missing';
+function MetricBar({
+  label,
+  value,
+  verdict,
+}: {
+  label: string;
+  value: number | null;
+  verdict: 'ai' | 'real';
+}) {
+  const boundedValue = value === null ? null : Math.max(0, Math.min(100, value));
 
-    const { Make, Model } = metadata as { Make?: unknown; Model?: unknown };
-    const hasCameraIdentity = [Make, Model].some(
-      (value) => typeof value === 'string' && value.trim().length > 0,
-    );
-    return hasCameraIdentity ? 'found' : 'missing';
-  } catch (error) {
-    console.error('Could not read image EXIF metadata:', error);
-    return 'unavailable';
+  return (
+    <div className="space-y-2 rounded-lg border border-border/60 bg-secondary/20 p-3">
+      <div className="flex items-center justify-between gap-3 text-sm">
+        <span className="font-medium">{label}</span>
+        <span className="font-display font-semibold">
+          {boundedValue === null ? 'N/A' : `${boundedValue.toFixed(0)}%`}
+        </span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={boundedValue ?? undefined}
+        aria-valuetext={boundedValue === null ? 'Not available' : `${boundedValue.toFixed(0)}%`}
+        className="h-2 overflow-hidden rounded-full bg-secondary"
+      >
+        {boundedValue !== null && (
+          <div
+            className={`h-full rounded-full transition-all ${
+              verdict === 'ai' ? 'bg-destructive' : 'bg-neon-green'
+            }`}
+            style={{ width: `${boundedValue}%` }}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function isVideoUpload(file: File): boolean {
+  return file.type.startsWith('video/') || SUPPORTED_VIDEO_EXTENSION.test(file.name);
+}
+
+function getUploadError(file: File): string | null {
+  if (isVideoUpload(file)) {
+    if (!SUPPORTED_VIDEO_EXTENSION.test(file.name)) {
+      return 'Unsupported video format. Upload an MP4, WebM, or MOV file.';
+    }
+    if (file.size > VIDEO_MAX_SIZE_BYTES) {
+      return 'Video is too large. The maximum supported size is 50 MB.';
+    }
+    return null;
   }
+
+  if (!file.type.startsWith('image/')) {
+    return 'Unsupported file. Upload an image or an MP4, WebM, or MOV video.';
+  }
+  return null;
+}
+
+function waitForVideoMetadata(video: HTMLVideoElement): Promise<void> {
+  if (video.readyState >= HTMLMediaElement.HAVE_METADATA && Number.isFinite(video.duration)) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('Could not read video metadata. The file may be damaged or use an unsupported codec.'));
+    }, 20000);
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      video.removeEventListener('loadedmetadata', handleMetadata);
+      video.removeEventListener('error', handleError);
+    };
+    const handleMetadata = () => {
+      cleanup();
+      if (!Number.isFinite(video.duration) || video.duration <= 0) {
+        reject(new Error('The video has no valid duration.'));
+        return;
+      }
+      resolve();
+    };
+    const handleError = () => {
+      cleanup();
+      reject(new Error('Could not load this video. Check that it is a valid MP4, WebM, or MOV file.'));
+    };
+
+    video.addEventListener('loadedmetadata', handleMetadata);
+    video.addEventListener('error', handleError);
+    video.load();
+  });
+}
+
+function seekVideo(video: HTMLVideoElement, timeSeconds: number, frameNumber: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error(`Could not seek to frame ${frameNumber}. The video may be damaged or use an unsupported codec.`));
+    }, 15000);
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      video.removeEventListener('seeked', handleSeeked);
+      video.removeEventListener('error', handleError);
+    };
+    const handleSeeked = () => {
+      cleanup();
+      resolve();
+    };
+    const handleError = () => {
+      cleanup();
+      reject(new Error(`Could not seek to frame ${frameNumber}. The video may be damaged or use an unsupported codec.`));
+    };
+
+    video.addEventListener('seeked', handleSeeked);
+    video.addEventListener('error', handleError);
+    try {
+      video.currentTime = timeSeconds;
+    } catch (error) {
+      cleanup();
+      reject(new Error(
+        `Could not seek to frame ${frameNumber}: ${error instanceof Error ? error.message : String(error)}`,
+      ));
+    }
+  });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => blob
+        ? resolve(blob)
+        : reject(new Error('Could not extract an image from the video frame.')),
+      'image/jpeg',
+      0.88,
+    );
+  });
 }
 
 export function AnalyzerSection() {
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
+  const videoElementRef = useRef<HTMLVideoElement>(null);
+  const [isAnalyzingVideo, setIsAnalyzingVideo] = useState(false);
+  const [videoFrameProgress, setVideoFrameProgress] = useState(0);
+  const [videoResult, setVideoResult] = useState<VideoAnalysisResult | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisStep, setAnalysisStep] = useState<AnalysisStep>('idle');
   const [modelState, setModelState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [modelError, setModelError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResult | null>(null);
-  const [isDebugPanelOpen, setIsDebugPanelOpen] = useState(false);
+  const [isTechnicalDetailsOpen, setIsTechnicalDetailsOpen] = useState(false);
   const [isRunningImageTest, setIsRunningImageTest] = useState(false);
   const testImageInputRef = useRef<HTMLInputElement>(null);
   const [activeTab, setActiveTab] = useState('image');
@@ -108,13 +284,19 @@ export function AnalyzerSection() {
 
   useEffect(() => {
     let active = true;
-    preloadImageClassifier()
+    preloadImageClassifier(DEFAULT_IMAGE_MODELS)
       .then(() => {
-        if (active) setModelState('ready');
+        if (active) {
+          setModelState('ready');
+          setModelError(null);
+        }
       })
       .catch((error: unknown) => {
         console.error('Could not preload the image classification model:', error);
-        if (active) setModelState('error');
+        if (active) {
+          setModelState('error');
+          setModelError(error instanceof Error ? error.message : String(error));
+        }
       });
 
     return () => {
@@ -125,28 +307,40 @@ export function AnalyzerSection() {
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
     const droppedFile = e.dataTransfer.files[0];
-    if (droppedFile && (droppedFile.type.startsWith('video/') || droppedFile.type.startsWith('image/'))) {
-      setFile(droppedFile);
-      setPreview(URL.createObjectURL(droppedFile));
-      setResult(null);
-    } else {
-      toast.error('Please upload a video or image file');
+    if (!droppedFile) return;
+    const uploadError = getUploadError(droppedFile);
+    if (uploadError) {
+      toast.error(uploadError);
+      return;
     }
+    setFile(droppedFile);
+    setPreview(URL.createObjectURL(droppedFile));
+    setResult(null);
+    setVideoResult(null);
   }, []);
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = e.target.files?.[0];
-    if (selectedFile) {
-      setFile(selectedFile);
-      setPreview(URL.createObjectURL(selectedFile));
-      setResult(null);
+    e.target.value = '';
+    if (!selectedFile) return;
+    const uploadError = getUploadError(selectedFile);
+    if (uploadError) {
+      toast.error(uploadError);
+      return;
     }
+    setFile(selectedFile);
+    setPreview(URL.createObjectURL(selectedFile));
+    setResult(null);
+    setVideoResult(null);
   };
 
   const clearFile = () => {
+    if (isAnalyzing || isAnalyzingVideo) return;
     setFile(null);
     setPreview(null);
     setResult(null);
+    setVideoResult(null);
+    setVideoFrameProgress(0);
   };
 
   const saveAnalysisToHistory = async (analysisResult: AnalysisResult) => {
@@ -179,10 +373,17 @@ export function AnalyzerSection() {
     setResult(null);
 
     try {
-      const [classifications, cameraMetadata] = await Promise.all([
-        classifyImageInWorker(file),
-        readCameraMetadata(file),
+      const classificationPromise = classifyImageInWorker(file).catch((error: unknown) => {
+        setModelState('error');
+        setModelError(error instanceof Error ? error.message : String(error));
+        throw error;
+      });
+      const [classifications, imageMetadata] = await Promise.all([
+        classificationPromise,
+        readImageMetadata(file),
       ]);
+      setModelState('ready');
+      setModelError(null);
       if (classifications.predictions.length === 0) {
         throw new Error('The image detectors returned no classification results.');
       }
@@ -207,14 +408,20 @@ export function AnalyzerSection() {
         throw new Error('No image detectors returned usable AI and real scores.');
       }
 
-      const aiScore = models.reduce((total, model) => total + model.aiScore, 0) / models.length;
-      const realScore = models.reduce((total, model) => total + model.realScore, 0) / models.length;
-      const verdict = models.some(({ aiScore: score }) => score >= AI_DETECTION_THRESHOLD)
-        ? 'ai'
-        : 'real';
-      const confidence = verdict === 'ai'
-        ? Math.max(aiScore, ...models.map(({ aiScore: score }) => score))
-        : realScore;
+      const smogyModel = models.find(({ modelId }) => modelId === SMOGY_MODEL_ID);
+      if (!smogyModel) {
+        throw new Error('The SMOGY model did not return a usable classification.');
+      }
+
+      const aiScore = smogyModel.aiScore;
+      const realScore = smogyModel.realScore;
+      const hasAiProvenance = imageMetadata.aiProvenanceReasons.length > 0;
+      const verdict = hasAiProvenance || aiScore >= IMAGE_AI_SCORE_CUTOFF ? 'ai' : 'real';
+      const confidence = hasAiProvenance
+        ? PROVENANCE_CONFIDENCE
+        : verdict === 'ai'
+          ? aiScore
+          : realScore;
       const data: AnalysisResult = {
         models,
         failures,
@@ -223,7 +430,10 @@ export function AnalyzerSection() {
         aiScore,
         realScore,
         analysisTime: performance.now() - analysisStartedAt,
-        cameraMetadata,
+        cameraMetadata: imageMetadata.cameraMetadata,
+        hasCameraMetadata: imageMetadata.hasCameraMetadata,
+        metadataFindings: imageMetadata.findings,
+        aiProvenanceReasons: imageMetadata.aiProvenanceReasons,
       };
 
       for (const model of models) {
@@ -250,6 +460,107 @@ export function AnalyzerSection() {
     } finally {
       setIsAnalyzing(false);
       setAnalysisStep('idle');
+    }
+  };
+
+  const analyzeVideo = async () => {
+    if (!file || !isVideoUpload(file) || isAnalyzingVideo) return;
+    const uploadError = getUploadError(file);
+    if (uploadError) {
+      toast.error(uploadError);
+      return;
+    }
+
+    const video = videoElementRef.current;
+    if (!video) {
+      toast.error('The video could not be prepared for analysis. Please select it again.');
+      return;
+    }
+
+    setIsAnalyzingVideo(true);
+    setVideoFrameProgress(0);
+    setVideoResult(null);
+    const analysisStartedAt = performance.now();
+
+    try {
+      await waitForVideoMetadata(video);
+      const duration = video.duration;
+      const frameResults: VideoFrameResult[] = [];
+
+      for (let index = 0; index < VIDEO_FRAME_COUNT; index += 1) {
+        setVideoFrameProgress(index + 1);
+        const timeSeconds = ((index + 0.5) / VIDEO_FRAME_COUNT) * duration;
+        await seekVideo(video, timeSeconds, index + 1);
+
+        const sourceWidth = video.videoWidth;
+        const sourceHeight = video.videoHeight;
+        if (sourceWidth === 0 || sourceHeight === 0) {
+          throw new Error(`Could not decode frame ${index + 1} from this video.`);
+        }
+        const scale = Math.min(1, VIDEO_FRAME_MAX_DIMENSION / Math.max(sourceWidth, sourceHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(sourceWidth * scale));
+        canvas.height = Math.max(1, Math.round(sourceHeight * scale));
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Could not create a canvas to extract video frames.');
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const frameBlob = await canvasToBlob(canvas);
+        const classifications = await classifyImageInWorker(frameBlob).catch((error: unknown) => {
+          setModelState('error');
+          setModelError(error instanceof Error ? error.message : String(error));
+          throw error;
+        });
+        setModelState('ready');
+        setModelError(null);
+        const smogyClassification = classifications.predictions.find(
+          ({ modelId }) => modelId === SMOGY_MODEL_ID,
+        );
+        if (!smogyClassification) {
+          throw new Error(`The image model returned no valid AI score for video frame ${index + 1}.`);
+        }
+
+        frameResults.push({
+          index: index + 1,
+          timeSeconds,
+          aiScore: getScoreForClass(smogyClassification.predictions, 'ai'),
+          preview: canvas.toDataURL('image/jpeg', 0.72),
+          device: smogyClassification.device,
+        });
+      }
+
+      const averageAiScore =
+        frameResults.reduce((total, frame) => total + frame.aiScore, 0) / frameResults.length;
+      const frameScores = frameResults.map(({ aiScore }) => aiScore);
+      const temporalConsistency =
+        100 - (Math.max(...frameScores) - Math.min(...frameScores)) * 100;
+      const videoProvenanceFindings = await scanProvenanceMarkers(file);
+      const hasVideoProvenanceMarker = videoProvenanceFindings.length > 0;
+      const provenanceReasons = videoProvenanceFindings
+        .map((finding) => `${finding} found in file bytes`);
+      const verdict = hasVideoProvenanceMarker || averageAiScore >= VIDEO_AI_SCORE_CUTOFF
+        ? 'ai'
+        : 'real';
+      setVideoResult({
+        verdict,
+        averageAiScore,
+        confidence: hasVideoProvenanceMarker
+          ? PROVENANCE_CONFIDENCE
+          : verdict === 'ai'
+            ? averageAiScore
+            : 1 - averageAiScore,
+        temporalConsistency,
+        frames: frameResults,
+        analysisTime: performance.now() - analysisStartedAt,
+        metadataFindings: videoProvenanceFindings,
+        aiProvenanceReasons: provenanceReasons,
+        hasCameraMetadata: false,
+      });
+      toast.success('Video analysis complete!');
+    } catch (error) {
+      console.error('Video analysis failed:', error);
+      toast.error(error instanceof Error ? error.message : 'Video analysis failed. Please try another file.');
+    } finally {
+      setIsAnalyzingVideo(false);
     }
   };
 
@@ -331,36 +642,47 @@ export function AnalyzerSection() {
     setTextResult(null);
 
     try {
-      const { data, error } = await supabase.functions.invoke<TextAnalysisResult>('analyze-text', {
-        body: { text },
+      let aiScore: number;
+      let modelId: string = TEXT_CLASSIFIER_MODEL_ID;
+      let device: ModelDevice | undefined;
+      let source: TextAnalysisResult['source'] = 'model';
+      let modelErrorMessage: string | undefined;
+      const sentenceVariation = calculateSentenceVariation(text);
+
+      try {
+        const classification = await classifyTextInWorker(text);
+        aiScore = classification.aiScore;
+        modelId = classification.modelId;
+        device = classification.device;
+      } catch (modelError) {
+        console.warn('Text detector model unavailable; using the local heuristic estimate.', modelError);
+        aiScore = estimateAiTextScore(text);
+        source = 'heuristic';
+        modelErrorMessage = modelError instanceof Error ? modelError.message : String(modelError);
+      }
+
+      const verdict = aiScore >= TEXT_AI_SCORE_CUTOFF ? 'ai' : 'human';
+      setTextResult({
+        verdict,
+        aiScore,
+        confidence: verdict === 'ai' ? aiScore : 1 - aiScore,
+        sentenceVariation,
+        modelId,
+        device,
+        source,
+        modelError: modelErrorMessage,
       });
-
-      if (error) {
-        console.error('Text analysis failed:', error);
-        toast.error(`Text analysis failed: ${error.message}`);
-        return;
-      }
-
-      if (!data) {
-        console.error('Text analysis returned no result');
-        toast.error('Text analysis returned no result. Please try again.');
-        return;
-      }
-
-      setTextResult(data);
     } catch (error) {
       console.error('Text analysis request failed:', error);
-      toast.error('Could not reach the text analysis service. Please try again.');
+      toast.error(error instanceof Error ? error.message : 'Text analysis failed. Please try again.');
     } finally {
       setIsTextAnalyzing(false);
     }
   };
 
-  const textVerdict = textResult?.verdict === 'ai'
-    ? { label: 'Likely AI-generated', className: 'border-destructive/50 bg-destructive/10 text-destructive' }
-    : textResult?.verdict === 'human'
-      ? { label: 'Likely human-written', className: 'border-neon-green/50 bg-neon-green/10 text-neon-green' }
-      : { label: 'Uncertain', className: 'border-primary/50 bg-primary/10 text-primary' };
+  const textVerdict: { label: string; tone: 'ai' | 'real' } = textResult?.verdict === 'ai'
+    ? { label: 'AI-GENERATED', tone: 'ai' }
+    : { label: 'HUMAN-WRITTEN', tone: 'real' };
 
   return (
     <section id="analyzer" className="scroll-mt-24 py-24 relative">
@@ -403,6 +725,11 @@ export function AnalyzerSection() {
               </TabsList>
 
               <TabsContent value="image">
+                {modelError && (
+                  <p role="alert" className="mb-4 break-words text-sm text-destructive">
+                    Image model failed to load: {modelError}
+                  </p>
+                )}
                 {!file ? (
                   <div
                     onDrop={handleDrop}
@@ -421,10 +748,13 @@ export function AnalyzerSection() {
                         <FileImage className="w-4 h-4" /> Image
                       </span>
                     </div>
+                    <p className="mt-3 text-xs text-muted-foreground">
+                      Video formats: MP4, WebM, and MOV · Maximum size: 50 MB
+                    </p>
                     <input
                       id="file-input"
                       type="file"
-                      accept="video/*,image/*"
+                      accept="image/*,.mp4,.webm,.mov,video/mp4,video/webm,video/quicktime"
                       onChange={handleFileSelect}
                       className="hidden"
                     />
@@ -439,7 +769,7 @@ export function AnalyzerSection() {
                       >
                         <X className="w-4 h-4" />
                       </button>
-                      {file.type.startsWith('video/') ? (
+                      {isVideoUpload(file) ? (
                         <video
                           src={preview!}
                           controls
@@ -453,6 +783,17 @@ export function AnalyzerSection() {
                         />
                       )}
                     </div>
+                    {isVideoUpload(file) && (
+                      <video
+                        ref={videoElementRef}
+                        src={preview ?? undefined}
+                        preload="metadata"
+                        muted
+                        playsInline
+                        className="hidden"
+                        aria-hidden="true"
+                      />
+                    )}
 
                     {isAnalyzing && (
                       <div className="flex items-start gap-3 rounded-lg bg-secondary/40 p-4" aria-live="polite">
@@ -471,6 +812,25 @@ export function AnalyzerSection() {
                         </div>
                       </div>
                     )}
+                    {isAnalyzingVideo && (
+                      <div className="flex items-start gap-3 rounded-lg bg-secondary/40 p-4" aria-live="polite">
+                        <Loader2 className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-primary" />
+                        <div className="w-full space-y-2">
+                          <p className="font-medium">
+                            {videoFrameProgress === 0
+                              ? 'Preparing video...'
+                              : `Analyzing frame ${videoFrameProgress} of ${VIDEO_FRAME_COUNT}`}
+                          </p>
+                          <Progress
+                            value={(videoFrameProgress / VIDEO_FRAME_COUNT) * 100}
+                            className="h-2"
+                          />
+                          <p className="text-sm text-muted-foreground">
+                            Extracting evenly spaced frames and analyzing them locally.
+                          </p>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Results */}
                     {result && !isAnalyzing && (
@@ -479,87 +839,93 @@ export function AnalyzerSection() {
                         animate={{ opacity: 1, scale: 1 }}
                         className="space-y-6"
                       >
-                        <div className={`rounded-xl border p-6 ${
+                        <div className={`rounded-xl border p-6 text-center ${
                           result.verdict === 'ai'
                             ? 'border-destructive/50 bg-destructive/10'
                             : 'border-neon-green/50 bg-neon-green/10'
                         }`}>
-                          <div className="flex items-center gap-4">
+                          <div className="flex flex-col items-center gap-2">
                             {result.verdict === 'ai' ? (
-                              <AlertTriangle className="h-12 w-12 shrink-0 text-destructive" />
+                              <AlertTriangle className="h-12 w-12 text-destructive" />
                             ) : (
-                              <CheckCircle className="h-12 w-12 shrink-0 text-neon-green" />
+                              <CheckCircle className="h-12 w-12 text-neon-green" />
                             )}
-                            <h3 className="font-display text-2xl font-bold">
-                              {result.verdict === 'ai'
-                                ? `AI-GENERATED (${(result.confidence * 100).toFixed(0)}%)`
-                                : `REAL (${(result.realScore * 100).toFixed(0)}%)`}
+                            <h3 className={`font-display text-3xl font-bold tracking-wide ${
+                              result.verdict === 'ai' ? 'text-destructive' : 'text-neon-green'
+                            }`}>
+                              {result.verdict === 'ai' ? 'DEEPFAKE DETECTED' : 'AUTHENTIC'}
                             </h3>
+                            <p className="text-sm text-muted-foreground">
+                              Confidence: {(result.confidence * 100).toFixed(0)}%
+                            </p>
+                            {result.aiProvenanceReasons.length > 0 && (
+                              <p className="text-xs text-muted-foreground">
+                                AI provenance metadata found
+                              </p>
+                            )}
+                            {!result.hasCameraMetadata && result.aiProvenanceReasons.length === 0 && (
+                              <p className="text-xs text-muted-foreground">
+                                No camera metadata. Result is less reliable.
+                              </p>
+                            )}
                           </div>
                         </div>
 
-                        <div className="space-y-1 break-words text-xs text-muted-foreground">
-                          {result.models.map((model) => (
-                            <p key={model.modelId}>
-                              <span className="font-medium">{model.name}</span>
-                              {' '}
-                              <code>{model.modelId}</code>
-                              {' · '}
-                              AI {(model.aiScore * 100).toFixed(1)}% · Real {(model.realScore * 100).toFixed(1)}%
-                              {' · '}
-                              {model.dtype}
-                            </p>
-                          ))}
-                          {result.failures.map((failure) => (
-                            <p key={failure.modelId}>
-                              <span className="font-medium">{failure.name}</span>
-                              {`: unavailable - ${failure.error}`}
-                            </p>
-                          ))}
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <MetricBar
+                            label="Artifact Detection"
+                            value={result.aiScore * 100}
+                            verdict={result.verdict}
+                          />
+                          <MetricBar
+                            label="Provenance Check"
+                            value={result.aiProvenanceReasons.length > 0 ? 100 : 0}
+                            verdict={result.verdict}
+                          />
+                          <MetricBar
+                            label="Camera Metadata"
+                            value={result.hasCameraMetadata ? 100 : 0}
+                            verdict={result.verdict}
+                          />
+                          <MetricBar
+                            label="Temporal Consistency"
+                            value={null}
+                            verdict={result.verdict}
+                          />
                         </div>
 
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between text-sm">
-                            <span className="font-medium">Ensemble confidence</span>
-                            <span className="text-muted-foreground">
-                              {(result.confidence * 100).toFixed(1)}%
-                            </span>
-                          </div>
-                          <Progress value={result.confidence * 100} className="h-2" />
-                          <p className="text-xs text-muted-foreground">
-                            AI score: {(result.aiScore * 100).toFixed(1)}% · Real score: {(result.realScore * 100).toFixed(1)}%
-                          </p>
-                        </div>
-
-                        <p className="text-xs text-muted-foreground">
-                          {result.cameraMetadata === 'found'
-                            ? 'Camera metadata found (supports authentic)'
-                            : result.cameraMetadata === 'missing'
-                              ? 'No camera metadata (common for screenshots and AI images)'
-                              : 'Camera metadata could not be read.'}
+                        <p className="text-center text-xs text-muted-foreground">
+                          AI estimate, not proof.
                         </p>
-                        <p className="text-xs text-muted-foreground">
-                          Analyzed in {(result.analysisTime / 1000).toFixed(1)}s
-                        </p>
-                        <p className="text-xs text-muted-foreground">AI estimate, not proof.</p>
                         <Collapsible
-                          open={isDebugPanelOpen}
-                          onOpenChange={setIsDebugPanelOpen}
+                          open={isTechnicalDetailsOpen}
+                          onOpenChange={setIsTechnicalDetailsOpen}
                           className="rounded-md border border-border/60"
                         >
                           <CollapsibleTrigger className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-muted-foreground">
-                            Model debug
-                            <ChevronDown className={`h-4 w-4 transition-transform ${isDebugPanelOpen ? 'rotate-180' : ''}`} />
+                            Technical details
+                            <ChevronDown className={`h-4 w-4 transition-transform ${isTechnicalDetailsOpen ? 'rotate-180' : ''}`} />
                           </CollapsibleTrigger>
                           <CollapsibleContent className="space-y-2 border-t border-border/60 px-3 py-3 text-xs">
+                            <p>Analyzed in {(result.analysisTime / 1000).toFixed(1)}s</p>
+                            <p>Image AI score cutoff: {(IMAGE_AI_SCORE_CUTOFF * 100).toFixed(0)}%</p>
+                            <p>Metadata found: {result.metadataFindings.length > 0
+                              ? result.metadataFindings.join(' · ')
+                              : 'No supported metadata fields.'}</p>
+                            {result.aiProvenanceReasons.length > 0 && (
+                              <p>AI provenance reason: {result.aiProvenanceReasons.join('; ')}</p>
+                            )}
                             {result.models.map((model) => (
-                              <div key={model.modelId} className="space-y-1">
+                              <div key={model.modelId} className="space-y-1 border-t border-border/60 pt-2">
                                 <p className="font-medium">{model.name}</p>
                                 <p>
                                   Model ID: <code className="break-all">{model.modelId}</code>
                                 </p>
                                 <p>
                                   Runtime: {model.device === 'webgpu' ? 'WebGPU' : 'WASM'} · {model.dtype}
+                                </p>
+                                <p>
+                                  Scores: AI {(model.aiScore * 100).toFixed(2)}% · Real {(model.realScore * 100).toFixed(2)}%
                                 </p>
                                 <p>
                                   Model config name: <code className="break-all">{model.configNameOrPath ?? 'not set'}</code>
@@ -616,35 +982,144 @@ export function AnalyzerSection() {
                         )}
                       </motion.div>
                     )}
+                    {videoResult && !isAnalyzingVideo && (
+                      <motion.div
+                        initial={{ opacity: 0, scale: 0.95 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        className="space-y-6"
+                        aria-live="polite"
+                      >
+                        <div className={`rounded-xl border p-6 text-center ${
+                          videoResult.verdict === 'ai'
+                            ? 'border-destructive/50 bg-destructive/10'
+                            : 'border-neon-green/50 bg-neon-green/10'
+                        }`}>
+                          <div className="flex flex-col items-center gap-2">
+                            {videoResult.verdict === 'ai' ? (
+                              <AlertTriangle className="h-12 w-12 text-destructive" />
+                            ) : (
+                              <CheckCircle className="h-12 w-12 text-neon-green" />
+                            )}
+                            <h3 className={`font-display text-3xl font-bold tracking-wide ${
+                              videoResult.verdict === 'ai' ? 'text-destructive' : 'text-neon-green'
+                            }`}>
+                              {videoResult.verdict === 'ai' ? 'DEEPFAKE DETECTED' : 'AUTHENTIC'}
+                            </h3>
+                            <p className="text-sm text-muted-foreground">
+                              Confidence: {(videoResult.confidence * 100).toFixed(0)}%
+                            </p>
+                            {videoResult.aiProvenanceReasons.length > 0 && (
+                              <p className="text-xs text-muted-foreground">
+                                AI provenance metadata found
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <MetricBar
+                            label="Artifact Detection"
+                            value={videoResult.averageAiScore * 100}
+                            verdict={videoResult.verdict}
+                          />
+                          <MetricBar
+                            label="Provenance Check"
+                            value={videoResult.aiProvenanceReasons.length > 0 ? 100 : 0}
+                            verdict={videoResult.verdict}
+                          />
+                          <MetricBar
+                            label="Camera Metadata"
+                            value={videoResult.hasCameraMetadata ? 100 : 0}
+                            verdict={videoResult.verdict}
+                          />
+                          <MetricBar
+                            label="Temporal Consistency"
+                            value={videoResult.temporalConsistency}
+                            verdict={videoResult.verdict}
+                          />
+                        </div>
+
+                        <div>
+                          <h4 className="mb-3 text-sm font-medium">Frame scores</h4>
+                          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                            {videoResult.frames.map((frame) => (
+                              <div key={frame.index} className="overflow-hidden rounded-lg border border-border/60">
+                                <img
+                                  src={frame.preview}
+                                  alt={`Video frame ${frame.index}`}
+                                  className="aspect-video w-full object-cover"
+                                />
+                                <div className="space-y-1 p-2 text-xs">
+                                  <p className="font-medium">
+                                    Frame {frame.index} · {(frame.timeSeconds).toFixed(1)}s
+                                  </p>
+                                  <p className="text-muted-foreground">
+                                    AI score: {(frame.aiScore * 100).toFixed(1)}%
+                                  </p>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <p className="text-center text-xs text-muted-foreground">
+                          Analyzed in {(videoResult.analysisTime / 1000).toFixed(1)}s
+                        </p>
+                        <p className="text-center text-xs text-muted-foreground">
+                          AI estimate, not proof.
+                        </p>
+                        <Collapsible
+                          open={isTechnicalDetailsOpen}
+                          onOpenChange={setIsTechnicalDetailsOpen}
+                          className="rounded-md border border-border/60"
+                        >
+                          <CollapsibleTrigger className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-muted-foreground">
+                            Technical details
+                            <ChevronDown className={`h-4 w-4 transition-transform ${isTechnicalDetailsOpen ? 'rotate-180' : ''}`} />
+                          </CollapsibleTrigger>
+                          <CollapsibleContent className="space-y-2 border-t border-border/60 px-3 py-3 text-xs">
+                            <p>
+                              Runtime: {Array.from(new Set(videoResult.frames.map(({ device }) => device)))
+                                .map((device) => device === 'webgpu' ? 'WebGPU' : 'WASM')
+                                .join(' → ')}
+                            </p>
+                            <p>Video AI score cutoff: {(VIDEO_AI_SCORE_CUTOFF * 100).toFixed(0)}%</p>
+                            <p>Temporal consistency: {videoResult.temporalConsistency.toFixed(1)}%</p>
+                            <p>Metadata found: {videoResult.metadataFindings.length > 0
+                              ? videoResult.metadataFindings.join(' · ')
+                              : 'No supported metadata fields.'}</p>
+                            {videoResult.aiProvenanceReasons.length > 0 && (
+                              <p>AI provenance reason: {videoResult.aiProvenanceReasons.join('; ')}</p>
+                            )}
+                          </CollapsibleContent>
+                        </Collapsible>
+                      </motion.div>
+                    )}
 
                     {/* Analyze button */}
-                    {!isAnalyzing && !result && (
+                    {!isAnalyzing && !isAnalyzingVideo && !result && !videoResult && (
                       <>
                         <Button
                           variant="hero"
                           size="lg"
                           className="w-full"
-                          onClick={analyzeFile}
-                          disabled={!file.type.startsWith('image/')}
+                          onClick={isVideoUpload(file) ? analyzeVideo : analyzeFile}
+                          disabled={isAnalyzing || isAnalyzingVideo}
                         >
                           Start Analysis
                         </Button>
-                        {!file.type.startsWith('image/') && (
-                          <p className="text-sm text-center text-muted-foreground">
-                            The current Hugging Face model supports images, not videos.
-                          </p>
-                        )}
                       </>
                     )}
 
-                    {result && (
+                    {(result || videoResult) && (
                       <Button
                         variant="neon"
                         size="lg"
                         className="w-full"
                         onClick={clearFile}
+                        disabled={isAnalyzing || isAnalyzingVideo}
                       >
-                        Analyze Another File
+                        ANALYZE ANOTHER FILE
                       </Button>
                     )}
                   </div>
@@ -691,45 +1166,83 @@ export function AnalyzerSection() {
                   disabled={isTextAnalyzing || text.length < TEXT_MIN_LENGTH}
                 >
                   {isTextAnalyzing && <Loader2 className="animate-spin" />}
-                  {isTextAnalyzing ? 'Analyzing text...' : 'Analyze Text'}
+                  {isTextAnalyzing ? 'Loading model / analyzing text...' : 'Analyze Text'}
                 </Button>
+
+                {isTextAnalyzing && (
+                  <p className="text-center text-sm text-muted-foreground" aria-live="polite">
+                    Running text analysis locally in your browser. The first model load may take a while.
+                  </p>
+                )}
 
                 {textResult && (
                   <motion.div
                     initial={{ opacity: 0, y: 12 }}
                     animate={{ opacity: 1, y: 0 }}
-                    className="rounded-xl border border-border/50 bg-secondary/30 p-6 space-y-6"
+                    className="space-y-6"
                     aria-live="polite"
                   >
-                    <div className={`rounded-lg border p-4 ${textVerdict.className}`}>
-                      <h3 className="font-display text-xl font-bold">{textVerdict.label}</h3>
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-sm">
-                        <span className="font-medium">Confidence</span>
-                        <span className="text-muted-foreground">
-                          {(textResult.confidence * 100).toFixed(1)}%
-                        </span>
+                    <div className={`rounded-xl border p-6 text-center ${
+                      textVerdict.tone === 'ai'
+                        ? 'border-destructive/50 bg-destructive/10'
+                        : 'border-neon-green/50 bg-neon-green/10'
+                    }`}>
+                      <div className="flex flex-col items-center gap-2">
+                        {textVerdict.tone === 'ai' ? (
+                          <AlertTriangle className="h-12 w-12 text-destructive" />
+                        ) : (
+                          <CheckCircle className="h-12 w-12 text-neon-green" />
+                        )}
+                        <h3 className={`font-display text-3xl font-bold tracking-wide ${
+                          textVerdict.tone === 'ai' ? 'text-destructive' : 'text-neon-green'
+                        }`}>
+                          {textVerdict.label}
+                        </h3>
+                        <p className="text-sm text-muted-foreground">
+                          Confidence: {(textResult.confidence * 100).toFixed(0)}%
+                        </p>
+                        {textResult.source === 'heuristic' && (
+                          <p className="text-xs font-medium text-amber-500">heuristic estimate</p>
+                        )}
                       </div>
-                      <Progress value={textResult.confidence * 100} className="h-2" />
                     </div>
 
-                    <div className="space-y-3">
-                      <h4 className="font-semibold">Reasons</h4>
-                      {textResult.reasons.length > 0 ? (
-                        <ul className="list-disc space-y-2 pl-5 text-sm text-muted-foreground">
-                          {textResult.reasons.map((reason, index) => (
-                            <li key={`${index}-${reason}`}>{reason}</li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p className="text-sm text-muted-foreground">No reasons were provided.</p>
-                      )}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <MetricBar
+                        label="AI Probability"
+                        value={textResult.aiScore * 100}
+                        verdict={textVerdict.tone}
+                      />
+                      <MetricBar
+                        label="Sentence Variation"
+                        value={textResult.sentenceVariation}
+                        verdict={textVerdict.tone}
+                      />
                     </div>
+
+                    {textResult.source === 'model' ? (
+                      <p className="break-all text-xs text-muted-foreground">
+                        Model: <code>{textResult.modelId}</code>
+                        {textResult.device && ` · Runtime: ${textResult.device === 'webgpu' ? 'WebGPU' : 'WASM'}`}
+                        {' · '}
+                        Decision cutoff: {(TEXT_AI_SCORE_CUTOFF * 100).toFixed(0)}%
+                      </p>
+                    ) : (
+                      <div className="space-y-1 text-xs text-muted-foreground">
+                        <p className="break-all">
+                          Attempted models: <code>{TEXT_CLASSIFIER_MODEL_IDS.join(', ')}</code>
+                        </p>
+                        <p>Decision cutoff: {(TEXT_AI_SCORE_CUTOFF * 100).toFixed(0)}%</p>
+                        {textResult.modelError && (
+                          <p className="break-words">
+                            Model loading error: {textResult.modelError}
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     <p className="text-xs text-muted-foreground">
-                      AI-text detection is an estimate and may be incorrect.
+                      AI estimate, not proof.
                     </p>
                   </motion.div>
                 )}

@@ -6,6 +6,7 @@ import {
   type ModelDevice,
   type ModelDType,
 } from '@/lib/imageClassifierConfig';
+import { loadWithBrowserCacheFallback } from '@/lib/transformersCache';
 
 const WARMUP_IMAGE_SIZE = 224;
 
@@ -83,11 +84,12 @@ async function loadAndWarmModel(
   device: ModelDevice,
 ): Promise<LoadedModel> {
   const { env, pipeline } = await import('@huggingface/transformers');
-  env.useBrowserCache = true;
-  const classifier = await pipeline('image-classification', definition.id, {
-    dtype: definition.dtype,
-    device,
-  });
+  const classifier = await loadWithBrowserCacheFallback(env, () =>
+    pipeline('image-classification', definition.id, {
+      dtype: definition.dtype,
+      device,
+    }),
+  );
 
   const modelConfig = classifier.model.config as typeof classifier.model.config & {
     _name_or_path?: string;

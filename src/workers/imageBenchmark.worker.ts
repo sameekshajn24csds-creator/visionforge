@@ -1,6 +1,7 @@
 import type { ImageClassificationPipeline } from '@huggingface/transformers';
 import { AI_DETECTION_THRESHOLD, mapModelLabelToClass, type ImageClass, type ModelDType } from '@/lib/imageClassifierConfig';
 import { calculateBenchmarkMetrics, type BenchmarkImageScore } from '@/lib/benchmarkMetrics';
+import { loadWithBrowserCacheFallback } from '@/lib/transformersCache';
 
 type BenchmarkCandidate = {
   id: string;
@@ -82,11 +83,12 @@ async function loadClassifier(
   device: 'webgpu' | 'wasm',
 ): Promise<ImageClassificationPipeline> {
   const { env, pipeline } = await import('@huggingface/transformers');
-  env.useBrowserCache = true;
-  const classifier = await pipeline('image-classification', candidate.id, {
-    dtype: candidate.dtype,
-    device,
-  });
+  const classifier = await loadWithBrowserCacheFallback(env, () =>
+    pipeline('image-classification', candidate.id, {
+      dtype: candidate.dtype,
+      device,
+    }),
+  );
   const config = classifier.model.config as ModelConfig;
   const mappedClasses = Object.values(config.id2label ?? {}).map(mapModelLabelToClass);
   if (!mappedClasses.includes('ai') || !mappedClasses.includes('real')) {
